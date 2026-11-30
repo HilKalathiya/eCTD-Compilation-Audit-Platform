@@ -6,3 +6,4 @@ Both are under 3000, so no run was started and no folder evidence/T-077/run1 exi
 Largest programs at that moment (working set, MB): Memory Compression 792, claude 668, Code 537, Code 513, Code 486.
 Mock runs of the new code (scripted model, no Gemma): evidence/T-077/mock1 (spec rows labelled: cross-check REJECTED, kept as proof), mock2, mock3 (PASSED, 66 of 66 numbers traced).
 The last real Gemma run is still evidence/T-076/demo/run2, made BEFORE the T-077 changes (Dissolution unit "%", no label on the study sentence).
+UPDATE (T-078): this note is now history. The real run was made later, after memory was freed (Available 5110 MB): evidence/T-077/run1 now exists (console evidence/T-077/run1_console.txt), DEMO PASSED, 66 of 66 numbers traced, fingerprint 4da72daea6b80457.

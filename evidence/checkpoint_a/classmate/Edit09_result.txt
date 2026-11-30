@@ -1,0 +1,7 @@
+CHECK OF ONE WORD FILE: classmate_test\Edit09.docx
+  numbers read from the Word file: 33 | accepted: 31 | rejected: 2
+  REJECTED number 0.050 next to fact M23-STAT|30C/75%RH|Degradation product|min: placement offset differs; sentence is not about this fact (the facts say 0.050)
+  REJECTED number (none) next to fact M23-STAT|30C/75%RH|Degradation product|max: placement without a number in the file (the facts say ?)
+  problem: the HTML and the Word file do not hold the same numbers
+  RESULT: REJECTED (2 numbers)
+  (this checks numbers, units and their places only; use classmate_kit.py score to check sentences and the CSV)

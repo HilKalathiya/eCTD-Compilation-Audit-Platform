@@ -189,6 +189,14 @@ class T077Fixes(unittest.TestCase):
             D.label_demo = plain
         self.assertEqual(code, 1, text)
         self.assertIn("cross-check failed", text)
+        import csv
+        failing = []
+        for f in (self.tmp / "run" / "draft").glob("render_*/crosscheck.csv"):
+            with open(f, newline="", encoding="utf-8-sig") as fh:
+                failing += [(r["fact_id"], r["number"]) for r in csv.DictReader(fh) if r["verdict"] != "MATCH"]
+        self.assertTrue(failing)
+        self.assertEqual({fid for fid, _ in failing}, {"M23-SPEC-LEK-dissolution_av", "M23-SPEC-LEK-degradation_product"})     # only the spec rows fail
+        self.assertEqual({n for _, n in failing}, {"80", "0.50"})
 
 
 class CheckOneDocx(unittest.TestCase):
@@ -223,6 +231,28 @@ class CheckOneDocx(unittest.TestCase):
         self.assertIn("REJECTED number 101.00 next to fact", buf.getvalue())                    # the new number has no fact that owns it
         self.assertIn("M23-STAT|25C/60%RH|Assay|max", buf.getvalue())                           # and the place of the fact that lost its number is named
         self.assertIn("REJECTED (", buf.getvalue())
+
+    def test_a_broken_docx_gives_a_clean_message_not_a_traceback(self):
+        from tools import classmate_kit as K
+        tmp = Path(tempfile.mkdtemp(prefix="check_docx_"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        with contextlib.redirect_stdout(io.StringIO()):
+            kit = K.prepare(tmp / "kit")
+        cases = {"not_a_zip.docx": b"this is not a zip file", "empty.docx": b""}
+        import zipfile
+        with zipfile.ZipFile(tmp / "no_document.docx", "w") as z:                    # a zip that is not a Word file
+            z.writestr("hello.txt", "hi")
+        with zipfile.ZipFile(tmp / "bad_xml.docx", "w") as z:                        # a Word-shaped zip whose document is not XML
+            z.writestr("word/document.xml", "<w:document><w:p>")
+        for name, data in cases.items():
+            (tmp / name).write_bytes(data)
+        for name in ("not_a_zip.docx", "empty.docx", "no_document.docx", "bad_xml.docx"):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = D.main(["--check-docx", str(tmp / name), "--kit", str(kit)])      # must return, not raise
+            self.assertEqual(code, 2, name)
+            self.assertIn("nothing was checked", err.getvalue(), name)
+            self.assertNotIn("Traceback", err.getvalue() + out.getvalue(), name)
 
     def test_missing_files_give_exit_2(self):
         err = io.StringIO()

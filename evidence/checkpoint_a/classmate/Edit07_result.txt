@@ -1,0 +1,8 @@
+CHECK OF ONE WORD FILE: classmate_test\Edit07.docx
+  numbers read from the Word file: 36 | accepted: 33 | rejected: 3
+  REJECTED number 24 next to fact unplaced:24: number has no placement (the facts say ?)
+  REJECTED number 99.45 next to fact unplaced:99.45: number has no placement (the facts say ?)
+  REJECTED number 100.00 next to fact unplaced:100.00: number has no placement (the facts say ?)
+  problem: the HTML and the Word file do not hold the same numbers
+  RESULT: REJECTED (3 numbers)
+  (this checks numbers, units and their places only; use classmate_kit.py score to check sentences and the CSV)

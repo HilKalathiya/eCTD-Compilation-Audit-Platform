@@ -1,0 +1,7 @@
+CHECK OF ONE WORD FILE: classmate_test\Edit08.docx
+  numbers read from the Word file: 33 | accepted: 30 | rejected: 3
+  REJECTED number 15 next to fact M23-STAT|25C/60%RH|Dissolution (15 min)|timepoint: sentence is not about this fact (the facts say 15)
+  REJECTED number 94.92 next to fact M23-STAT|25C/60%RH|Dissolution (15 min)|min: sentence is not about this fact (the facts say 94.92)
+  REJECTED number 96.00 next to fact M23-STAT|25C/60%RH|Dissolution (15 min)|max: sentence is not about this fact (the facts say 96.00)
+  RESULT: REJECTED (3 numbers)
+  (this checks numbers, units and their places only; use classmate_kit.py score to check sentences and the CSV)

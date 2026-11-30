@@ -1,0 +1,12 @@
+CHECK OF ONE WORD FILE: classmate_test\Edit05.docx
+  numbers read from the Word file: 33 | accepted: 25 | rejected: 8
+  REJECTED number 15 next to fact M23-P8|15-30C excursion|excursion_permitted_low|0: unit after the number is not '°C'; sentence is not about this fact (the facts say 15)
+  REJECTED number 30 next to fact M23-P8|15-30C excursion|excursion_permitted_high|0: placement offset differs; sentence is not about this fact (the facts say 30)
+  REJECTED number 36 next to fact M23-P8|25C/60%RH|study_duration_demonstrated|36: placement offset differs (the facts say 36)
+  REJECTED number 6 next to fact M23-P8|40C/75%RH|study_duration_demonstrated|6: placement offset differs (the facts say 6)
+  REJECTED number 0.050 next to fact M23-STAT|25C/60%RH|Degradation product|min: sentence is not about this fact (the facts say 0.050)
+  REJECTED number 0.122 next to fact M23-STAT|25C/60%RH|Degradation product|max: unit after the number is not '% area'; sentence is not about this fact (the facts say 0.122)
+  REJECTED number 94.92 next to fact M23-STAT|25C/60%RH|Dissolution (15 min)|min: sentence is not about this fact (the facts say 94.92)
+  REJECTED number 96.00 next to fact M23-STAT|25C/60%RH|Dissolution (15 min)|max: unit after the number is not '% dissolved'; sentence is not about this fact (the facts say 96.00)
+  RESULT: REJECTED (8 numbers)
+  (this checks numbers, units and their places only; use classmate_kit.py score to check sentences and the CSV)

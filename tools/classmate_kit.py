@@ -205,6 +205,20 @@ def _label(kind, sentence, where):
     return kind or "?"
 
 
+def classify_sentence(sentence, names):
+    """S.m23d_classify, plus the ONE extra shape the demo writes since T-077: a study sentence with the demo label in front and its first letter
+    lower-case ("In illustrative demonstration data, stability was demonstrated for 36 months ..."). Nothing else is added: without the exact label,
+    or with a capital letter after it, or with any other kind of sentence behind the label, the sentence still fits no pattern."""
+    c = S.m23d_classify(sentence, names)
+    if c is not None or not sentence.startswith(S.M23_LABEL):
+        return c
+    rest = sentence[len(S.M23_LABEL):]
+    if not rest[:1].islower():
+        return None
+    c = S.m23d_classify(rest[0].upper() + rest[1:], names, kinds=("study",))
+    return c if c is not None and c[0] == "study" else None
+
+
 def wording_checks(fmt, units, task, rows):
     """The sentence patterns of the writer's gate (c)/(e) applied to the SAVED text: every sentence must fit one allowed pattern, the sentences must be
     the expected ones in order, and a claim must agree with the outside-limit count. Works for html and docx alike."""
@@ -217,7 +231,7 @@ def wording_checks(fmt, units, task, rows):
         for s in SENTENCE_SPLIT.split(text.strip()):
             if not s:
                 continue
-            c = S.m23d_classify(s, names)
+            c = classify_sentence(s, names)
             label = _label(c[0], s, where) if c else "?"
             got.append(label)
             words = [w for w in list(names["cond"]) + [a.split(" (")[0] for a in names["attr"]] if w in s]

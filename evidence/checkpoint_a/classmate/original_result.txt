@@ -1,0 +1,4 @@
+CHECK OF ONE WORD FILE: evidence\T-077\run1\draft\render_4\M23.docx
+  numbers read from the Word file: 33 | accepted: 33 | rejected: 0
+  RESULT: every number matches its fact
+  (this checks numbers, units and their places only; use classmate_kit.py score to check sentences and the CSV)

@@ -1,0 +1,15 @@
+CHECK OF ONE WORD FILE: classmate_test\Edit03.docx
+  numbers read from the Word file: 34 | accepted: 24 | rejected: 10
+  REJECTED number 0.122 next to fact M23-STAT|25C/60%RH|Degradation product|max: placement offset differs; unit after the number is not '% area'; sentence is not about this fact (the facts say 0.122)
+  REJECTED number 0.050 next to fact M23-STAT|30C/75%RH|Degradation product|min: placement offset differs; sentence is not about this fact (the facts say 0.050)
+  REJECTED number 0.122 next to fact unplaced:0.122: number has no placement (the facts say ?)
+  REJECTED number 0.050 next to fact M23-STAT|40C/75%RH|Degradation product|min: placement offset differs; sentence is not about this fact (the facts say 0.050)
+  REJECTED number 15 next to fact M23-STAT|30C/75%RH|Dissolution (15 min)|timepoint: placement offset differs (the facts say 15)
+  REJECTED number 15 next to fact M23-STAT|40C/75%RH|Dissolution (15 min)|timepoint: placement offset differs (the facts say 15)
+  REJECTED number 0.050 next to fact M23-STAT|25C/60%RH|Degradation product|min: placement offset differs; sentence is not about this fact (the facts say 0.050)
+  REJECTED number 15 next to fact M23-STAT|40C/75%RH|Dissolution (15 min)|timepoint: placement offset differs (the facts say 15)
+  REJECTED number 15 next to fact M23-STAT|25C/60%RH|Dissolution (15 min)|timepoint: placement offset differs (the facts say 15)
+  REJECTED number (none) next to fact M23-STAT|25C/60%RH|Assay|max: placement without a number in the file (the facts say ?)
+  problem: the HTML and the Word file do not hold the same numbers
+  RESULT: REJECTED (10 numbers)
+  (this checks numbers, units and their places only; use classmate_kit.py score to check sentences and the CSV)

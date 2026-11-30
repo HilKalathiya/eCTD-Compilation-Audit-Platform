@@ -1,7 +1,7 @@
 # Classmate test - a person who is not on the team tries to fool the checker
 
 Why: tests made by the team only test what the team thought of. A person who did not build the system will try things we did not.
-**Status: kit READY, test NOT YET DONE.** It needs a real person. The scripted "classmate" in `tests/test_classmate_kit.py` is a rehearsal of the kit, not this test.
+**Status: DONE once (T-078).** One real classmate edited 10 copies of the Word file; saved in `evidence/checkpoint_a/classmate/` with the score sheet `SCORE.md`: 10 of 10 files rejected, 23 of 24 listed changes caught, 1 missed (a deleted sentence with no number). The results used the numbers-only `--check-docx` command (below); the full `score` step was not used for them. The scripted "classmate" in `tests/test_classmate_kit.py` is a rehearsal of the kit, not this test. Another round with a new person can use the steps below.
 
 ## For the organiser (Hil)
 1. Make a kit from a finished demo run that PASSED. The ready kit `evidence/T-076/classmate/kit1` was made from `evidence/T-076/demo/run2` (the run that passed; `run1` FAILED and has no usable document). To make another one:

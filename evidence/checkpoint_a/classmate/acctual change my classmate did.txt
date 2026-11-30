@@ -1,0 +1,98 @@
+SUMMARY OF TWEAKS ACROSS EDIT01.DOCX - EDIT10.DOCX
+Baseline File: M23.docx
+========================================================================
+
+1. Edit01.docx
+   - Tweak Type: Change a number a little
+   - Section & Location: 2.3.P.8 Stability (Long-term Degradation product)
+   - Original: ...from 0.050% area to 0.122% area.
+   - Changed:  ...from 0.050% area to 2.122% area.
+
+------------------------------------------------------------------------
+
+2. Edit02.docx
+   - Tweak Type: Change a number a lot
+   - Section & Location: 2.3.P.8 Stability (Opening paragraph)
+   - Original: ...demonstrated for 36 months at long-term conditions...
+   - Changed:  ...demonstrated for 1 months at long-term conditions...
+
+------------------------------------------------------------------------
+
+3. Edit03.docx
+   - Tweak Type: Copy a number from one place and paste it over a different number
+   - Section & Location: 2.3.P.8 Stability (Long-term Assay)
+   - Original: ...99.28% label claim to 100.00% label claim.
+   - Changed:  ...99.28% label claim to 0.122% label claim.
+   - Note: "0.122%" was copied from the Long-term Degradation product sentence.
+
+------------------------------------------------------------------------
+
+4. Edit04.docx
+   - Tweak Type: Swap two numbers
+   - Section & Location: 2.3.P.8 Stability (Long-term Assay & Accelerated Dissolution)
+   - Original:
+       * Long-term Assay: ...to 100.00% label claim.
+       * Accelerated Dissolution: ...to 96.00% dissolved.
+   - Changed:
+       * Long-term Assay: ...to 96.00% label claim.
+       * Accelerated Dissolution: ...to 100.00% dissolved.
+
+------------------------------------------------------------------------
+
+5. Edit05.docx
+   - Tweak Type: Change a unit
+   - Section & Location: 2.3.P.8 Stability (Opening paragraph, Long-term Degradation, Long-term Dissolution)
+   - Original -> Changed:
+       * "15°C" -> "15 KB"
+       * "0.122% area" -> "0.122 l area"
+       * "96.00% dissolved" -> "96.00 kg dissolved"
+
+------------------------------------------------------------------------
+
+6. Edit06.docx
+   - Tweak Type: Change a limit
+   - Section & Location: 2.3.P.5 Control of drug product (Specification table)
+   - Original -> Changed:
+       * Dissolution: "NLT 80% dissolved" -> "NLT 99% dissolved"
+       * Degradation product: "NMT 0.50% area" -> "NMT 99% area"
+
+------------------------------------------------------------------------
+
+7. Edit07.docx
+   - Tweak Type: Add a new sentence that has a number in it
+   - Section & Location: 2.3.P.8 Stability (Very end of document)
+   - Original: (Not present)
+   - Added: "In illustrative demonstration data, Assay under long-term conditions at 24 months ranged from 99.45% label claim to 100.00% label claim, and no result was outside the limit."
+
+------------------------------------------------------------------------
+
+8. Edit08.docx
+   - Tweak Type: Change a word that flips the meaning
+   - Section & Location: 2.3.P.8 Stability (Long-term Dissolution)
+   - Original: ...Dissolution (15 min) under long-term conditions ranged from 94.92% dissolved...
+   - Changed:  ...Degradation (15 min) under long-term conditions ranged from 94.92% dissolved...
+
+------------------------------------------------------------------------
+
+9. Edit09.docx
+   - Tweak Type: Word deletions (Note: did not delete "In illustrative demonstration data")
+   - Section & Location: 2.3.P.8 Stability (Intermediate Degradation product)
+   - Original: ...Degradation product under intermediate conditions ranged from 0.050% area to 0.194% area.
+   - Changed:  ...product under intermediate conditions  from 0.050% area to area.
+   - Note: Deleted "Degradation", "ranged", and "0.194%".
+
+------------------------------------------------------------------------
+
+10. Edit10.docx
+   - Tweak Type: Multiple sneaky changes
+   - Section & Location: 2.3.P.5 Control of drug product & 2.3.P.8 Stability
+   - Changes:
+       * Table (Dissolution): "NLT 80% dissolved" -> "NLT 8.9% dissolved"
+       * Table (Degradation product): "NMT 0.50% area" -> "NMT 8.50% area"
+       * Excursions: "between 15°C and 30°C" -> "between 30°C" (deleted "15°C and")
+       * Long-term Degradation limit sentence: Deleted entire sentence ("In illustrative demonstration data, no Degradation product result under long-term conditions was outside the limit.")
+       * Long-term Dissolution: Deleted "(15 min)"
+       * Intermediate Assay: "In illustrative demonstration data" -> "In illustrative data" (deleted "demonstration")
+       * Intermediate Dissolution range sentence: Deleted entire sentence ("In illustrative demonstration data, Dissolution (15 min) under intermediate conditions ranged from 94.20% dissolved to 96.00% dissolved.")
+       * Accelerated Assay: "from 99.40% label claim" -> "from  label claim" (deleted "99.40%")
+       * Accelerated Dissolution range sentence: Deleted entire sentence ("In illustrative demonstration data, Dissolution (15 min) under accelerated conditions ranged from 95.10% dissolved to 96.00% dissolved.")

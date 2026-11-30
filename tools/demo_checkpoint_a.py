@@ -120,8 +120,8 @@ def csv_lines(path=None):
 
 
 def build_csv_world(path=None):
-    """(task, rows): every fact comes from the CSV. Stability rows: G.collect_stability. The ONE specification row (Dissolution) is read from the
-    'limit' and 'unit' columns of the CSV's first row of that test, with that CSV line as its source. The Lek specification row is only a TEMPLATE
+    """(task, rows): every fact comes from the CSV. Stability rows: G.collect_stability. The TWO specification rows (Dissolution, Degradation product;
+    see SPEC_FROM_CSV) are each read from the 'limit' and 'unit' columns of the CSV's first row of that test, with that CSV line as its source. The Lek specification row is only a TEMPLATE
     (it gives the field layout); every value of the new spec fact is overwritten from the CSV."""
     path = path or CSV_PATH
     rows = G.collect_stability(path)
@@ -245,12 +245,23 @@ def check_docx(docx, kit):
     if not docx.is_file() or not (keep / "rows.json").is_file():
         print("need an existing .docx and a kit folder made by tools/classmate_kit.py prepare (it holds trusted/rows.json)", file=sys.stderr)
         return 2
+    import zipfile
+    try:
+        with zipfile.ZipFile(docx) as z:                                           # a broken file gives a clear message, not a traceback
+            z.getinfo("word/document.xml")
+    except (zipfile.BadZipFile, KeyError, OSError) as e:
+        print(f"{docx} is not a readable Word file ({type(e).__name__}: {e}); nothing was checked", file=sys.stderr)
+        return 2
     rows = json.loads((keep / "rows.json").read_text(encoding="utf-8"))
     with tempfile.TemporaryDirectory(prefix="check_docx_") as tmp:
         work = Path(tmp) / "render"
         shutil.copytree(keep / "render", work)
         shutil.copyfile(docx, work / "M23.docx")                                   # only the Word file is theirs; the HTML is the untouched one
-        cc = X.run(work, rows, keep / "ref" / "p5_placements.jsonl", keep / "ref" / "p8")
+        try:
+            cc = X.run(work, rows, keep / "ref" / "p5_placements.jsonl", keep / "ref" / "p8")
+        except Exception as e:                                                      # noqa: BLE001 - e.g. XML that is not valid Word XML
+            print(f"{docx} could not be read as a Word file ({type(e).__name__}: {e}); nothing was checked", file=sys.stderr)
+            return 2
     word = [r for r in cc["rows"] if r["format"] == "docx"]
     bad = [r for r in word if r["verdict"] != "MATCH"]
     print("CHECK OF ONE WORD FILE: %s" % docx)
@@ -375,7 +386,7 @@ def _run(args, out, say, results, plant_number, plant_draft):
         run_kw["ref"] = T4.write_reference4(task, rows, out / "ref")
         run_kw["check_rows"] = args.world()[1]         # the cross-check reads the CSV a second, separate time
     plain_build = L.build_sections
-    L.build_sections = lambda *a, **k: label_demo(plain_build(*a, **k))        # labels the spec rows and the study sentence (see label_demo)
+    L.build_sections = lambda *a, **k: label_demo(plain_build(*a, **k))        # labels the study sentence only; the spec rows are NOT labelled (see label_demo)
     try:
         res = L.run_world(client, task, work, graph, seed=L.SEED, temperature=0.0, **run_kw)
     finally:
