@@ -1,5 +1,9 @@
 ﻿# STATE (newest first; Claude Code keeps this <= 40 lines; Hil re-uploads it to the Claude Project after each milestone)
 
+## 2026-12-02 — T-085 (tooling: close the python -c / -m holes) — done
+- **Guard:** python runs only as `python <file.py>` or `python -m` pytest/unittest/pip(list,show)/ectd_engine/writer_test/tools; `-c` and stdin always refused (AST checker removed). PowerShell allows exactly `(Get-Counter '<counter>').CounterSamples.CookedValue`. Live check in a NEW session still to do.
+- **Full suite:** 1189 tests OK (444 s), FLAGS none. One replay line relabelled OK -> NO (python -c).
+
 ## 2026-12-01 — T-084 (tooling: guard = allowlist, worktrees, PowerShell) — done (suite line last)
 - **`tools/bash_guard.py` is now an ALLOWLIST** (Bash + PowerShell tools): every segment's program must be on the list (git status/log/diff/show/ls-files/rev-parse/add/commit/push/fetch/branch-list, python <file.py>/-m, grep/cat/head/tail/ls/find ..., docker ps/compose ps|up, ollama list|ps, pip list|show); else refused with a reason. Writers (cp/mv/rm/touch/mkdir/dd/tee/sed -i, Set-Content ...) run only into the temp allowlist and never inside a protected root (project folder + main checkout, so a worktree cannot touch main). Unreadable command = refused (fail closed).
 - **PowerShell matcher** added in `.claude/settings.json` (same script, `--powershell`): Get-*, Select-String, Test-Path, Measure-Object, Write-Output + allowlisted programs only. Replay test now reads the committed `tests/fixtures/guard_replay.txt`. Live check (new session) still to do.

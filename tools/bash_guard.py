@@ -2,9 +2,10 @@
 
 Claude Code runs this before every Bash / PowerShell call (see .claude/settings.json) and sends the call as JSON on stdin.
 The command is cut into segments (&& || ; | ( ) newline). EVERY segment's program must be on the allowlist or the whole call is refused (exit 2, one line on stderr).
-Allowed: git status/log/diff/show/ls-files/rev-parse/add/commit/push/fetch/branch(list), python/py <file.py> or -m <module>, grep/rg/cat/head/tail/wc/ls/dir/pwd/cd/echo/printf/
+Allowed: git status/log/diff/show/ls-files/rev-parse/add/commit/push/fetch/branch(list), python/py <file.py> or -m <allowlisted module>, grep/rg/cat/head/tail/wc/ls/dir/pwd/cd/echo/printf/
 sort/uniq/find (no -delete/-exec), docker ps/compose ps|up, ollama list|ps, pip list|show, where/which, read-only sed, a few harmless filters (cut, tr, diff ...).
-Short python -c / stdin snippets only when they import nothing risky and write no file outside the temp folder.
+python -c and python - (code from stdin) are ALWAYS refused: python can write files in too many ways to check its code. python -m only runs pytest, unittest, pip (list/show),
+ectd_engine, writer_test, tools (and their submodules).
 Writers (cp mv rm touch mkdir dd tee sed -i, Set-Content ...) run ONLY when every target is in the temp allowlist (/tmp, $TMP/$TEMP, the Claude scratchpad, /dev/null)
 and never inside a protected root (CLAUDE_PROJECT_DIR and the main checkout = parent of `git rev-parse --git-common-dir`, so a worktree cannot touch the main repo).
 Redirects (> >>) go only to that same temp allowlist. PowerShell calls (--powershell or tool_name PowerShell) use the same guard: Get-*, Select-String, Test-Path, Measure-Object, Write-Output ... only.
@@ -13,7 +14,6 @@ A bad hook input (not JSON) = allow + log "guard error"; but a command the guard
 Manual check:  echo {"tool_input":{"command":"git checkout -- STATE.md"}} | python tools/bash_guard.py     (exit code 2)
 Standard library only.
 """
-import ast
 import json
 import os
 import posixpath
@@ -316,6 +316,9 @@ class Refuse(Exception):
     pass
 
 
+GET_COUNTER = re.compile(r"\(Get-Counter[ \t]+'[^'\r\n]*'\)\.CounterSamples\.CookedValue(?=[\s;|]|$)", re.I)
+
+
 def ps_split(text):
     """Cut PowerShell text into segments [(words, redirect_targets)]. Anything we cannot read safely raises Refuse."""
     segs, words, redirs = [], [], []
@@ -356,6 +359,10 @@ def ps_split(text):
             i += 2
         elif c == "`":
             raise Refuse("a backtick")
+        elif c == "(" and not has and GET_COUNTER.match(text, i):     # the one read-only form: (Get-Counter '<counter>').CounterSamples.CookedValue
+            buf.append("Write-Output")                                # stands in for the value; harmless as a word, and a write target "Write-Output" is refused
+            has = True
+            i = GET_COUNTER.match(text, i).end()
         elif c in "{}()":
             raise Refuse("a script block or parentheses")
         elif c == "[":
@@ -529,13 +536,7 @@ GIT_SUBS = {"status", "log", "diff", "show", "ls-files", "rev-parse", "add", "co
             "check-ignore", "cat-file", "rev-list", "ls-tree", "config"}      # the last five only read (config: see git_reason)
 GIT_BRANCH_LIST = {"-a", "-r", "-v", "-vv", "-l", "--list", "--show-current", "--all", "--remotes", "--verbose", "--no-color", "--color",
                    "--merged", "--no-merged", "--contains", "--no-contains", "--sort", "--format", "--points-at"}
-SAFE_MODS = {"sys", "json", "re", "math", "collections", "itertools", "functools", "hashlib", "datetime", "textwrap", "string", "statistics",
-             "pathlib", "os", "csv", "base64", "html", "tempfile", "unicodedata", "difflib", "fnmatch", "glob", "random", "time", "typing", "dataclasses", "enum", "decimal", "fractions"}
-OS_SAFE = {"environ", "getenv", "getcwd", "listdir", "path", "sep", "linesep", "name", "stat", "walk", "cpu_count", "scandir", "fspath", "curdir", "pardir", "pathsep"}
-BAD_NAMES = {"exec", "eval", "compile", "getattr", "setattr", "delattr", "globals", "locals", "vars", "input", "breakpoint", "__import__"}
-BAD_ATTRS = {"system", "popen", "spawn", "fork", "kill", "startfile", "write_text", "write_bytes", "unlink", "rmdir", "touch", "mkdir", "makedirs",
-             "rename", "symlink_to", "hardlink_to", "chmod", "chown", "truncate", "modules", "meta_path", "path_hooks", "exec_module", "load_module",
-             "removedirs", "rmtree"}
+PY_MODULES = {"pytest", "unittest", "pip", "ectd_engine", "writer_test", "tools"}      # python -m <top-level name>; submodules (a.b.c) follow their top name
 TEMP_CREATOR = re.compile(r"mkdtemp|mktemp|gettempdir")
 
 
@@ -559,77 +560,6 @@ def note_temp_variables(text, ctx):
             inner = text[m.end():j]
         if TEMP_CREATOR.search(inner):
             ctx.vars[m.group(1)] = "$TEMP/_"
-
-
-# ---------------------------------------------------------------- python snippets (python -c / python - <<EOF)
-def _open_ok(call, is_name):
-    """open(...) is fine to read; to write, its path must be a plain string on the temp allowlist."""
-    if any(k.arg is None for k in call.keywords):
-        return False
-    pos = call.args if is_name else [None] + list(call.args)
-    mode = pos[1] if len(pos) > 1 else None
-    for k in call.keywords:
-        if k.arg == "mode":
-            mode = k.value
-    if mode is None:
-        return True
-    if not (isinstance(mode, ast.Constant) and isinstance(mode.value, str)):
-        return False
-    if not set(mode.value) - set("rbtU"):
-        return True
-    first = call.args[0] if (is_name and call.args) else None
-    return isinstance(first, ast.Constant) and isinstance(first.value, str) and allowed(first.value, {})
-
-
-def py_code_reason(code):
-    """Reason string if this python snippet is not clearly safe, else None."""
-    try:
-        tree = ast.parse(code)
-    except (SyntaxError, ValueError, RecursionError):
-        return "python code the guard cannot read"
-    os_ok, called = set(), set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-            called.add(id(node.func))
-        if isinstance(node, ast.Name) and node.id == "open" and not isinstance(node.ctx, ast.Load):
-            return "python rebinds open"
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "os":
-            if node.attr not in OS_SAFE:
-                return f"python os.{node.attr}"
-            os_ok.add(id(node.value))
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for a in node.names:
-                if a.name.split(".")[0] not in SAFE_MODS:
-                    return f"python imports {a.name}"
-        elif isinstance(node, ast.ImportFrom):
-            top = (node.module or "").split(".")[0]
-            if node.level or top not in SAFE_MODS or top == "os":
-                return f"python imports from {node.module}"
-        elif isinstance(node, ast.Name):
-            if node.id in BAD_NAMES or (node.id.startswith("__") and node.id != "__name__"):
-                return f"python name {node.id}"
-            if node.id == "open" and id(node) not in called:
-                return "python uses open without calling it directly"
-            if node.id == "os" and id(node) not in os_ok:
-                return "python uses os in a way the guard cannot follow"
-        elif isinstance(node, ast.Attribute):
-            if node.attr.startswith("__") or node.attr in BAD_ATTRS:
-                return f"python attribute {node.attr}"
-        elif isinstance(node, ast.Call):
-            f = node.func
-            fname = f.id if isinstance(f, ast.Name) else (f.attr if isinstance(f, ast.Attribute) else "")
-            if any(k.arg == "dir" for k in node.keywords) or (fname in ("mkstemp", "mkdtemp", "NamedTemporaryFile", "TemporaryDirectory") and len(node.args) > 2):
-                return "python temp file with a chosen folder"
-            if isinstance(f, ast.Name) and f.id == "open" and not _open_ok(node, True):
-                return "python open() for writing outside the temp folder"
-            if isinstance(f, ast.Attribute):
-                if f.attr == "open" and not _open_ok(node, False):
-                    return "python .open() for writing"
-                if f.attr == "replace" and len(node.args) + len(node.keywords) < 2:
-                    return "python Path.replace"
-    return None
 
 
 # ---------------------------------------------------------------- per-program rules
@@ -671,29 +601,32 @@ def python_reason(args, ctx, bodies, depth, ps):
     k = 0
     while k < len(args):
         a = args[k]
-        if re.fullmatch(r"-[A-Za-z]*c", a):
-            if k + 1 >= len(args):
-                return "python -c with no code"
-            return py_code_reason(args[k + 1])
-        if re.fullmatch(r"-[A-Za-z]*m", a):
-            mod = args[k + 1] if k + 1 < len(args) else ""
-            rest = args[k + 2:]
-            if not mod:
-                return "python -m with no module"
-            top = mod.split(".")[0].lower()
-            if top in ("venv", "ensurepip", "compileall", "zipapp"):
-                return f"python -m {mod} writes files"
-            if top in ("pip", "pip3") and not (rest and rest[0] in ("list", "show")):
-                return "python -m pip: only list and show are allowed"
-            return None
-        if a in ("-W", "-X"):
-            k += 2
-        elif a == "-":
-            if not bodies or ps:
-                return "python reading code from stdin"
-            return next((r for r in (py_code_reason(b) for b, _q in bodies) if r), None)
-        elif a.startswith("-"):
+        if a == "-":
+            return "python reading code from stdin is not allowed"
+        if a.startswith("--"):
             k += 1
+        elif a.startswith("-"):                            # a cluster of one-letter flags, e.g. -I, -Bm, -Wignore, -cCODE, -mMODULE
+            step, j = 1, 1
+            while j < len(a):
+                ch = a[j]
+                if ch == "c":
+                    return "python -c is not allowed (run a .py file or an allowed -m module)"
+                if ch == "m":
+                    mod = a[j + 1:] or (args[k + 1] if k + 1 < len(args) else "")
+                    rest = args[k + (1 if a[j + 1:] else 2):]
+                    if not mod:
+                        return "python -m with no module"
+                    top = mod.split(".")[0]
+                    if top not in PY_MODULES:
+                        return f"python -m {mod} is not on the allowed list"
+                    if top == "pip" and not (rest and rest[0] in ("list", "show")):
+                        return "python -m pip: only list and show are allowed"
+                    return None
+                if ch in "WX":                             # takes a value: glued (-Wignore) or the next word
+                    step = 1 if a[j + 1:] else 2
+                    break
+                j += 1
+            k += step
         else:
             if not re.search(r"\.pyw?$", a.lower()):
                 return f"python runs {a}, which is not a .py file"

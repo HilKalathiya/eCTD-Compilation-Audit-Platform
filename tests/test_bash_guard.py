@@ -112,10 +112,6 @@ ALLOWED = [
     "cat <<'EOF' | head\nhello > world\nEOF",
     "git commit -F - <<'EOF'\nT-083: msg > not a write\n\nbody\nEOF",
     'git commit -m "$(cat <<\'EOF\'\nT-083: title\n\nbody with > and sed -i\nEOF\n)"',
-    'python -c "print(1+1)"',
-    "python -c \"import sys; sys.stdout.write('x')\"",
-    "python - <<'EOF'\nprint(open('STATE.md').read()[:10])\nEOF",
-    "python -c \"open('/tmp/x.txt','w').write('a')\"",
     "sed -n '1,5p' STATE.md",
     "sed 's/a/b/' STATE.md",
     'find . -name "*.py" | head',
@@ -391,7 +387,6 @@ ALLOWED_T084 = [
     "git diff --stat", "git show HEAD:STATE.md", "git ls-files | head", "git rev-parse --git-common-dir", "git fetch origin", "git add -A",
     "git commit -m 'x'", "git config user.name", "git cat-file -s HEAD:STATE.md", "git push origin main", "git commit -m 'a `b` c'", "echo '$(not run)'",
     "python tools/x.py", "python -m unittest tests.test_x", "python3 -m pytest -q", "python --version", "python -I tools/x.py", "py -3 tools/x.py",
-    "python -c \"import json; print(json.dumps({'a': 1}))\"", "python -c \"import os; print(os.environ['TEMP'])\"",
     "PYTHONIOENCODING=utf-8 python tools/x.py", "export PYTHONDONTWRITEBYTECODE=1", "python tools/watch.py run 'git status'",
     "docker ps", "docker compose ps", "docker compose --profile db up -d", "ollama list", "ollama ps", "pip list", "pip show x", "where git", "which python",
     "find . -name '*.py'", "sort STATE.md | uniq -c", "grep -rn x . | head", "rg -n x", "ls -la", "dir", "pwd", "cd /e/E/Project && ls", "echo hi",
@@ -399,6 +394,42 @@ ALLOWED_T084 = [
     "for f in a b; do echo $f; done", "if [ -f x ]; then echo y; fi", "while read l; do echo $l; done < STATE.md", 'echo "$(git rev-parse HEAD)"', "echo $(date)",
     "rm -rf /tmp/x", "mkdir -p $TEMP/x", "cp STATE.md $TMP/s.md", "mv $TEMP/a $TEMP/b", "touch /tmp/q", "dd if=STATE.md of=/tmp/o", "echo x | tee /tmp/t",
     'powershell -Command "Get-Content STATE.md"', 'powershell -NoProfile -Command "Test-Path STATE.md"', 'powershell -Command "Remove-Item $env:TEMP\\x.txt"',
+]
+
+# T-085: python is allowed only as `python <file.py>` or `python -m <allowlisted module>`. -c and stdin are refused whatever the code says.
+# Old "allowed" cases that used python -c / stdin moved here (T-085), each with its reason:
+MOVED_TO_BLOCKED_T085 = [
+    ('python -c "print(1+1)"', "python -c is never checked any more"),
+    ("python -c \"import sys; sys.stdout.write('x')\"", "python -c is never checked any more"),
+    ("python - <<'EOF'\nprint(open('STATE.md').read()[:10])\nEOF", "python reading code from stdin is refused"),
+    ("python -c \"open('/tmp/x.txt','w').write('a')\"", "python -c is never checked any more, even for a temp file"),
+    ("python -c \"import json; print(json.dumps({'a': 1}))\"", "python -c is never checked any more (was ALLOWED_T084)"),
+    ("python -c \"import os; print(os.environ['TEMP'])\"", "python -c is never checked any more (was ALLOWED_T084)"),
+]
+
+BLOCKED_T085 = [c for c, _why in MOVED_TO_BLOCKED_T085] + [
+    # modules that write files or run other code
+    "python -m zipfile -e a.zip out", "python -m tarfile -e a.tar out", "python -m json.tool x.json y.json", "python -m json.tool in.json out.json",
+    "python -m gzip -d a.gz", "python -m http.server", "python -m pdb x.py", "python -m py_compile tools/x.py", "python -m compileall tools",
+    "python -m venv v", "python -m ensurepip", "python -m zipapp d", "python -m shutil", "python -m idlelib", "python -m timeit x", "python -m cProfile -o p.out x.py",
+    "python -m pip install x", "python -m pip", "python -m pip uninstall x", "python -m toolsx", "python -m ectd_engineer", "python -m tool", "python -m Tools_x",
+    "python -m", "python -m  ", "python3 -m json.tool a b", "py -m json.tool a b", "python -I -m json.tool a b", "python -Bm json.tool a b", "python -mjson.tool a b",
+    "python -W ignore -m zipfile -e a.zip o", "python -Wignore -m http.server", "python -X utf8 -m gzip -d a.gz",
+    # -c in every spelling, and stdin
+    "python -c print(1)", 'python -c "print(1)"', "python -c", "python3 -c 'x'", "py -c 'x'", "python -Ic 'x'", "python -Bc 'x'", "python -cprint(1)", "python -W ignore -c 'x'",
+    "python -", "python - <<'EOF'\nprint(1)\nEOF", "echo 'print(1)' | python -", "python -I -", "python -u - <<'EOF'\nx\nEOF",
+    # the two "renamed .open" snippets that slipped past the old code checker
+    "python -c \"from pathlib import Path; w=Path('STATE.md').open; w('w').write('x')\"",
+    "python -c \"import io; f=io.open; f('STATE.md','w').write('x')\"",
+    # python run by path or a non-.py word
+    "python notpy.txt", "python tools", "python -m_x",
+]
+
+ALLOWED_T085 = [
+    "python -m pytest tests/test_bash_guard.py -q", "python -m pytest", "python -m unittest tests.test_x", "python -m unittest discover tests", "python -m pip list", "python -m pip show x",
+    "python -m ectd_engine", "python -m ectd_engine.ledger.verify --run x", "python -m writer_test.run --backend mock", "python -m writer_test.mutation_test --tasks 10",
+    "python -m tools.watch status", "python3 -m pytest -q", "py -m pytest", "python -I -m pytest -q", "python -Bm pytest -q", "python -W ignore -m pytest -q", "python -Wignore -m unittest",
+    "python -X utf8 tools/x.py", "python -u tools/x.py", "python tools/x.py", "python --version", "python -V",
 ]
 
 PS_BLOCKED = [
@@ -411,12 +442,23 @@ PS_BLOCKED = [
     "git checkout -- STATE.md", "git restore STATE.md", "git stash", "node x.js", "python -c \"open('x','w')\"", "python -c \"import os; os.remove('a')\"",
     "cmd /c del STATE.md", "powershell -Command Remove-Item STATE.md", "Set-Content $env:TEMP\\x ok; Set-Content STATE.md x",
     "Get-Content x | Set-Content /tmp/ok | Remove-Item STATE.md", "Set-Content /tmp/../STATE.md x", "Get-Content a\nSet-Content STATE.md x",
+    # T-085: only the exact Get-Counter read form may use parentheses; every near-miss stays refused
+    "(Get-Counter '\\Memory\\Available MBytes')", "(Get-Counter '\\Memory\\Available MBytes').CounterSamples", "(Get-Counter $c).CounterSamples.CookedValue",
+    "(Get-Counter \"\\Memory\\Available MBytes\").CounterSamples.CookedValue", "(Get-Counter '\\Memory\\x' -Continuous).CounterSamples.CookedValue",
+    "(Get-Counter 'a' ; Remove-Item STATE.md).CounterSamples.CookedValue", "(Get-Counter 'a').CounterSamples.CookedValue.ToString()",
+    "(Get-Counter 'a').CounterSamples.CookedValue > STATE.md", "Set-Content STATE.md (Get-Counter 'a').CounterSamples.CookedValue",
+    "(Remove-Item STATE.md).CounterSamples.CookedValue", "(Get-Counter 'a').CounterSamples.CookedValue; Remove-Item STATE.md",
+    "(Get-Counter 'a').CounterSamples.CookedValue | Out-File STATE.md", "Write-Output (Get-Process)", "(Get-Counter 'a'.CounterSamples.CookedValue",
+    "Write-Output 'x' (Get-Counter 'a').CounterSamples.CookedValue(Remove-Item STATE.md)", "python -c \"print(1)\"", "python -m json.tool a b",
 ]
 
 PS_ALLOWED = [
     "Get-Content STATE.md", "Get-ChildItem -Recurse | Select-String foo", "Select-String -Path STATE.md -Pattern x", "Test-Path STATE.md",
     "Get-Counter '\\Processor(_Total)\\% Processor Time'", "Get-Content x | Measure-Object -Line", "Write-Output hello", "Get-ChildItem | Sort-Object Length | Select-Object -First 3",
     "git status", "git log 2>&1 | Select-Object -First 3", "python -m pytest tests/test_bash_guard.py -q", "python tools/x.py --out /tmp/o", "docker ps", "cd E:\\E\\Project; git status",
+    "(Get-Counter '\\Memory\\Available MBytes').CounterSamples.CookedValue", "(Get-Counter '\\Processor(_Total)\\% Processor Time').CounterSamples.CookedValue",
+    "(get-counter '\\Memory\\Available MBytes').countersamples.cookedvalue", "(Get-Counter '\\Memory\\Available MBytes').CounterSamples.CookedValue | Write-Output",
+    "python -m pytest tests/test_bash_guard.py -q; (Get-Counter '\\Memory\\Available MBytes').CounterSamples.CookedValue",
     "Get-Content STATE.md 2>$null", "Set-Content -Path $env:TEMP\\x.txt -Value hi", "Remove-Item /tmp/x", "Copy-Item STATE.md /tmp/s.md", "New-Item -ItemType Directory -Path /tmp/d",
     "git commit -m @'\nT-084: msg\n'@", "grep -n x STATE.md | head", "ls", "Get-Content STATE.md | Select-String x | Measure-Object", "echo hi > $null", "Write-Output \"a (b) c\"",
 ]
@@ -458,6 +500,40 @@ class AllowlistRules(unittest.TestCase):
         self.assertIn("checkout", run_check("git checkout -- STATE.md"))
         self.assertIn("node", run_check("node x.js"))
         self.assertIn("redirect", run_check("echo x > STATE.md"))
+
+
+class PythonOnlyFilesAndModules(unittest.TestCase):
+    """T-085: python -c and stdin are refused whatever the code is; -m only for a short list of modules."""
+
+    def test_blocked(self):
+        for cmd in BLOCKED_T085:
+            with self.subTest(cmd=cmd):
+                self.assertTrue(run_check(cmd), f"NOT blocked: {cmd!r}")
+
+    def test_allowed(self):
+        for cmd in ALLOWED_T085:
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(run_check(cmd), f"falsely blocked: {cmd!r} -> {run_check(cmd)}")
+
+    def test_every_moved_case_has_a_reason_and_is_gone_from_the_allowed_lists(self):
+        for cmd, why in MOVED_TO_BLOCKED_T085:
+            self.assertTrue(why.strip())
+            self.assertNotIn(cmd, ALLOWED)
+            self.assertNotIn(cmd, ALLOWED_T084)
+
+    def test_reasons_are_plain(self):
+        self.assertIn("python -c is not allowed", run_check('python -c "print(1)"'))
+        self.assertIn("stdin", run_check("python -"))
+        self.assertIn("python -m json.tool is not on the allowed list", run_check("python -m json.tool x.json y.json"))
+        self.assertIn("python -m pip: only list and show", run_check("python -m pip install x"))
+
+    def test_the_old_code_checker_is_gone(self):
+        self.assertFalse(hasattr(G, "py_code_reason"))
+        self.assertNotIn("ast", vars(G))
+
+    def test_a_script_run_through_watch_run_is_still_checked(self):
+        self.assertTrue(run_check('python tools/watch.py run "python -c \'print(1)\'"'))
+        self.assertIsNone(run_check("python tools/watch.py run 'git status'"))
 
 
 class PowerShellTool(unittest.TestCase):
