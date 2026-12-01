@@ -49,7 +49,7 @@ Exit code 0 only if steps 1-4 pass (including the source trace) AND both planted
 - **Real Gemma run with the T-077 fixes: `evidence/T-077/run1` (console `run1_console.txt`) PASSED:** 24 drafts for 11 sections (10 rejections, then corrected), 66 of 66 numbers traced, both plants rejected, run fingerprint `4da72daea6b80457`. The saved files show "NLT 80% dissolved" and the labelled study sentence. The older `evidence/T-076/demo/run2` was made before these fixes (unit "%", no label on the study sentence). A first T-077 attempt was skipped because free memory was 2593 MB (`evidence/T-077/real_gemma_run_not_done.txt`, kept); it was done later at 5110 MB. One passing real run is not a statistic: real runs can fail.
 - Only these 66 CSV lines were run through the chain; nothing here tests other data.
 - The classmate test was done once, with one person, on the numbers-only command. Its one miss is a deleted sentence that holds no number (see `evidence/checkpoint_a/classmate/SCORE.md`). The wording check of `classmate_kit.py score` names that sentence, but it was not what produced the saved results.
-- Not covered here: the video, the ledger (Phase 4, not built), the review UI.
+- Not covered here: the ledger (built later in T-080, see `docs/LEDGER.md`; the demo does not write to it), the review UI.
 
 ## What to say (2-minute video script)
 - (0:00) "I will show that a language model can help write a regulatory document without ever writing a number."
