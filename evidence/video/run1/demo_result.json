@@ -1,0 +1,31 @@
+{
+ "run_fingerprint": "3c82efc72593fb89",
+ "steps_ok": {
+  "1": true,
+  "2": true,
+  "3": true,
+  "4": true,
+  "5": true,
+  "6": true,
+  "7": true
+ },
+ "plant_number_rejected": true,
+ "plant_digit_rejected": true,
+ "mock": false,
+ "synthetic": false,
+ "source_trace": {
+  "numbers": 66,
+  "traced": 66,
+  "untraced": 0,
+  "crosscheck_total": 66,
+  "html": 33,
+  "docx": 33
+ },
+ "hashes": {
+  "M23.html": "3302f15bbccda3594e1cf911ca2c6f080d1cecad5e98fd6ffe091a2bd3ff4f11",
+  "M23.docx": "a3bc625e7f20c9db79b7ca596b4d9b38dcabc4e72721307de84a8035dac91f8b",
+  "attempts.jsonl": "2734c46c11c4231879d1c18f365ec70a99dbbc65e747c82a00d66dc7901c558a",
+  "graph_snapshot.json": "bc387a8419d7d1470e2b495ab1e299707340e0f0d7cd4dc0432208862f2c6e06",
+  "finerenone_stability.csv": "f6cff45346fb8ca350a749545bfe9e520c40fa325de0e0959c784569c9c0b671"
+ }
+}

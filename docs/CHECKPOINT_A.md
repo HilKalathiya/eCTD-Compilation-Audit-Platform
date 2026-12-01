@@ -12,7 +12,9 @@ Plan v2 (`handoff/brain/04_plan_and_next_steps.md`, line 62): **"CSV -> facts ->
 | 5 | rendered document | **DONE** | HTML and Word file, saved and re-read by the cross-check |
 | 6 | planted wrong number rejected | **DONE** | demo step 5 (number changed in a copy) and step 6 (digit typed by the model) |
 | 7 | classmate plants 10 errors | **DONE** (one classmate, numbers-only check) | a person who is not on the team made 10 edited Word files (`evidence/checkpoint_a/classmate/`, score sheet `SCORE.md`): **10 of 10 files rejected; 23 of 24 listed changes caught, 1 missed** (a deleted sentence with no number in it: the long-term Degradation "no result outside the limit" sentence). The clean original: 0 rejected. The results come from the numbers-only command `--check-docx`; the full `classmate_kit.py score` was not used for them. The scripted rehearsal is not this test |
-| 8 | 2-minute video | **NOT YET** | script is ready (below); Hil records it |
+| 8 | 2-minute video | **DONE** | `evidence/video/Video Project.mp4`, length 1:49. Shows the real Gemma run `evidence/video/run1` (PASSED, 66/66 traced, both plants rejected, fingerprint 3c82efc72593fb89). Voiceover: AI-generated in Hil's own voice |
+
+**Checkpoint A: COMPLETE**
 
 ## How to run it
 ```
