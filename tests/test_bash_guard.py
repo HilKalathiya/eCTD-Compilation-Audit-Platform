@@ -313,18 +313,240 @@ def shutil_rmtree(p):
 
 
 class ReplayAcceptedHistory(unittest.TestCase):
-    def test_no_false_blocks_on_last_300_bash_lines(self):
-        log = ROOT / ".brain" / "activity.log"
-        if not log.exists():
-            self.skipTest("no .brain/activity.log on this machine")
-        cmds = []
-        for ln in log.read_text(encoding="utf-8", errors="replace").splitlines():
-            m = re.match(r"^\S+ Bash (.*)$", ln)
-            if m and not m.group(1).startswith("BLOCKED"):
-                cmds.append(m.group(1).replace(" \u23ce ", "\n"))
-        blocked = [c for c in cmds[-300:] if run_check(c)]
-        unexpected = [c for c in blocked if not any(k in c for k in KNOWN_BAD_IN_LOG)]
-        self.assertEqual(unexpected, [], "false blocks:\n" + "\n---\n".join(c[:300] for c in unexpected))
+    """T-084: replays a COMMITTED snapshot of real commands (tests/fixtures/guard_replay.txt), not the live log.
+    Line format: OK<TAB>command (must pass) or NO<TAB>command (must be refused: awk, curl, project imports in python -c ...). \u23ce = newline."""
+
+    def load(self):
+        rows = []
+        for ln in (ROOT / "tests" / "fixtures" / "guard_replay.txt").read_text(encoding="utf-8").splitlines():
+            if ln.strip():
+                tag, _, cmd = ln.partition("\t")
+                rows.append((tag, cmd.replace(" \u23ce ", "\n")))
+        return rows
+
+    def test_snapshot_is_big_enough_and_has_both_kinds(self):
+        rows = self.load()
+        self.assertGreaterEqual(sum(t == "OK" for t, _ in rows), 40)
+        self.assertGreaterEqual(sum(t == "NO" for t, _ in rows), 5)
+        self.assertTrue(all(t in ("OK", "NO") for t, _ in rows))
+
+    def test_no_false_blocks_on_last_300_bash_lines(self):       # same name as the old live-log test; now reads the committed snapshot
+        wrong = []
+        for tag, cmd in self.load():
+            why = run_check(cmd)
+            if (tag == "OK") == bool(why):
+                wrong.append(f"{tag} but guard said {why!r}: {cmd[:200]}")
+        self.assertEqual(wrong, [], "snapshot mismatch:\n" + "\n---\n".join(wrong))
+
+    def test_known_bad_in_old_log_is_never_marked_ok(self):
+        for tag, cmd in self.load():
+            if tag == "OK":
+                self.assertFalse(any(k in cmd for k in KNOWN_BAD_IN_LOG), cmd[:200])
+
+
+# ---------------------------------------------------------------- T-084: allowlist, worktrees, PowerShell
+# a blocklist misses the next trick; an allowlist refuses anything it does not know. Every one of these MUST be refused.
+BLOCKED_T084 = [
+    # git: only the safe commands
+    "git checkout -- STATE.md", "git checkout main", "git restore STATE.md", "git restore --staged --worktree STATE.md",
+    "git clean -fdx", "git reset --hard HEAD", "git stash", "git stash pop", "git rm STATE.md", "git mv a b", "git apply x.patch",
+    "git config user.name x", "git -c core.pager=x status", "git -C /some/other/repo status", "git --git-dir=x status", "git",
+    "git push --force origin main", "git push -f", "git push origin +main", "git branch newname", "git branch -D x", "git branch -m a b",
+    "git diff --output=out.txt", "git log --output=out.txt", "git merge x", "git rebase main", "git pull", "git cherry-pick abc", "git tag v1",
+    # other programs that can write
+    "node -e \"require('fs').writeFileSync('a','b')\"", "node x.js", "ex -sc 'wq' STATE.md", "vim -c 'wq' STATE.md", "vi STATE.md",
+    "awk -i inplace '{print}' STATE.md", "awk 'BEGIN{print 1 > \"x\"}'", "perl -e 'unlink 1'", "ruby -e 1", "xargs rm", "ls | xargs rm",
+    "env rm STATE.md", "command rm STATE.md", "time rm STATE.md", "nohup rm STATE.md &", "./git status", "./rm x", "/usr/bin/rm x", "$X status",
+    "bash -c 'ls'", "sh script.sh", "eval ls", "source x.sh", ". x.sh", "curl -o x http://a", "cmd /c dir", "wget http://a",
+    "rm STATE.md", "rm -rf docs", "mv STATE.md /tmp/x", "cp /tmp/x STATE.md", "dd of=STATE.md", "touch STATE.md", "mkdir newdir", "truncate -s 0 STATE.md",
+    "tee STATE.md", "sed -i 's/a/b/' STATE.md", "sed -n 'w out.txt' STATE.md", "sed 's/a/b/e' STATE.md", "sed -f script.sed STATE.md",
+    "find . -delete", "find . -exec rm {} ;", "find . -fprint out.txt", "sort -o STATE.md STATE.md", "sort STATE.md --output=out", "uniq a.txt b.txt",
+    "rg --pre rm x", "docker rm x", "docker run x", "docker compose down", "docker compose exec x sh", "ollama pull x", "ollama rm x",
+    "pip install x", "pip uninstall x", "python -m pip install x", "python -m venv v",
+    # python: only a file, -m, or a safe snippet
+    "python", "python notpy.txt", "echo 'open(\"x\",\"w\")' | python -", "python -c \"import os; os.remove('a')\"", "python -c \"import shutil\"",
+    "python -c \"import subprocess\"", "python -c \"__import__('os').system('x')\"", "python -c \"exec('1')\"", "python -c \"import os; os.system('x')\"",
+    "python -c \"from tools import watch\"", "python -c \"open('STATE.md','w').write('x')\"", "python -c \"print(open('a.txt','r+'))\"",
+    "python - <<'EOF'\nimport subprocess\nEOF", "python - <<'EOF'\nfrom pathlib import Path\nPath('a').unlink()\nEOF",
+    # tricks around quotes, substitutions and variables
+    "echo hi > /tmp/$(rm STATE.md)", 'echo "$(echo $(rm STATE.md))"', "cat <<EOF\n$(rm STATE.md)\nEOF", "echo `rm STATE.md`", "(rm STATE.md)",
+    "ls $(rm STATE.md)", "echo \"`rm STATE.md`\"", 'echo "$(echo ")" ; rm STATE.md; echo ")")"', 'echo "$(git status; rm STATE.md)"',
+    "echo \"$(echo 'a\"b' ; touch STATE.md)\"", 'echo "a $(echo "$(rm STATE.md)") b"', "X=1 ls", "PATH=/tmp/x ls", "export PATH=/tmp/x", "GIT_SSH_COMMAND=x git push", "T=/tmp; rm $T/../STATE.md",
+    "rm $UNKNOWN", "rm -rf /tmp", "rm /tmp/x STATE.md", "cp a /tmp/x STATE.md", "mv /tmp/a /tmp/b STATE.md", "ls > STATE.md", "ls >| STATE.md",
+    "foo() { rm STATE.md; }; foo", "ls;rm STATE.md", "ls&&rm STATE.md", "ls||rm STATE.md", "ls\nrm STATE.md", "true && { rm STATE.md; }",
+    # review findings: an unknown $VAR after a safe prefix, and python snippets that dodge the open() check
+    'for X in ../../../../../../e/E/Project; do rm -rf "$TEMP/$X"; done', "read X <<< '../../STATE.md'; rm -rf /tmp/$X", "rm /tmp/$UNKNOWN/x",
+    "echo x > $TEMP/$Y", "rm $env:TEMP/$Z",
+    "python -c \"o=open; o('STATE.md','w').write('x')\"", "python -c \"list(map(open,['STATE.md'],['w']))\"",
+    "python -c \"from pathlib import Path; Path('a').replace(target='STATE.md')\"", "python -c \"import tempfile; tempfile.mkstemp(dir='.')\"",
+    "python -c \"import tempfile; tempfile.mkstemp('a','b','.')\"",
+    # PowerShell started from the Bash tool
+    'powershell -Command "Remove-Item STATE.md"', 'powershell -Command "Copy-Item a.txt b.txt"', 'powershell -Command "Move-Item a b"',
+    'powershell -Command "Set-Content STATE.md x"', 'powershell -File x.ps1', 'powershell -Command "Invoke-Expression ls"', 'powershell -Command "Get-Content a | ForEach-Object { 1 }"',
+    "Copy-Item a.txt b.txt", "Remove-Item STATE.md", "Rename-Item a b", "Move-Item a b", "Clear-Content STATE.md",
+]
+
+ALLOWED_T084 = [
+    "git status", "git status && git log -1", "git --no-pager log -5", "git -C . status", "git branch", "git branch -a", "git branch --list 'x*'",
+    "git diff --stat", "git show HEAD:STATE.md", "git ls-files | head", "git rev-parse --git-common-dir", "git fetch origin", "git add -A",
+    "git commit -m 'x'", "git config user.name", "git cat-file -s HEAD:STATE.md", "git push origin main", "git commit -m 'a `b` c'", "echo '$(not run)'",
+    "python tools/x.py", "python -m unittest tests.test_x", "python3 -m pytest -q", "python --version", "python -I tools/x.py", "py -3 tools/x.py",
+    "python -c \"import json; print(json.dumps({'a': 1}))\"", "python -c \"import os; print(os.environ['TEMP'])\"",
+    "PYTHONIOENCODING=utf-8 python tools/x.py", "export PYTHONDONTWRITEBYTECODE=1", "python tools/watch.py run 'git status'",
+    "docker ps", "docker compose ps", "docker compose --profile db up -d", "ollama list", "ollama ps", "pip list", "pip show x", "where git", "which python",
+    "find . -name '*.py'", "sort STATE.md | uniq -c", "grep -rn x . | head", "rg -n x", "ls -la", "dir", "pwd", "cd /e/E/Project && ls", "echo hi",
+    "printf '%s\\n' x", "wc -l STATE.md", "cut -c1-10 STATE.md", "ls | head && echo done", "ls 2>&1 | tail -3",
+    "for f in a b; do echo $f; done", "if [ -f x ]; then echo y; fi", "while read l; do echo $l; done < STATE.md", 'echo "$(git rev-parse HEAD)"', "echo $(date)",
+    "rm -rf /tmp/x", "mkdir -p $TEMP/x", "cp STATE.md $TMP/s.md", "mv $TEMP/a $TEMP/b", "touch /tmp/q", "dd if=STATE.md of=/tmp/o", "echo x | tee /tmp/t",
+    'powershell -Command "Get-Content STATE.md"', 'powershell -NoProfile -Command "Test-Path STATE.md"', 'powershell -Command "Remove-Item $env:TEMP\\x.txt"',
+]
+
+PS_BLOCKED = [
+    "Set-Content STATE.md x", "Set-Content -Path STATE.md -Value x", "Add-Content STATE.md x", "Out-File STATE.md", "'x' | Out-File STATE.md", "Get-Content a | Set-Content b",
+    "New-Item STATE.md", "New-Item -ItemType Directory -Path newdir", "Remove-Item STATE.md", "Remove-Item -Recurse -Force docs", "rm STATE.md", "del STATE.md",
+    "Copy-Item a.txt b.txt", "Move-Item a b", "Rename-Item a b", "Clear-Content STATE.md", "sc STATE.md x", "Export-Csv x.csv", "echo x > STATE.md",
+    "Get-Content a >> STATE.md", "Invoke-Expression 'ls'", "iex 'ls'", "Start-Process cmd", "Invoke-WebRequest http://a -OutFile x", "& ls", "$x = 1", "$x",
+    "[IO.File]::WriteAllText('a','b')", "Get-Content (Remove-Item x)", "Get-ChildItem | ForEach-Object { Remove-Item $_ }", "Get-Process; Remove-Item x",
+    "Write-Output $(rm x)", 'Write-Output "$(rm x)"', "Get-Content `x", "Get-Content x -OutVariable y; Remove-Item y", "@{a=1}", "if ($true) { Remove-Item x }",
+    "git checkout -- STATE.md", "git restore STATE.md", "git stash", "node x.js", "python -c \"open('x','w')\"", "python -c \"import os; os.remove('a')\"",
+    "cmd /c del STATE.md", "powershell -Command Remove-Item STATE.md", "Set-Content $env:TEMP\\x ok; Set-Content STATE.md x",
+    "Get-Content x | Set-Content /tmp/ok | Remove-Item STATE.md", "Set-Content /tmp/../STATE.md x", "Get-Content a\nSet-Content STATE.md x",
+]
+
+PS_ALLOWED = [
+    "Get-Content STATE.md", "Get-ChildItem -Recurse | Select-String foo", "Select-String -Path STATE.md -Pattern x", "Test-Path STATE.md",
+    "Get-Counter '\\Processor(_Total)\\% Processor Time'", "Get-Content x | Measure-Object -Line", "Write-Output hello", "Get-ChildItem | Sort-Object Length | Select-Object -First 3",
+    "git status", "git log 2>&1 | Select-Object -First 3", "python -m pytest tests/test_bash_guard.py -q", "python tools/x.py --out /tmp/o", "docker ps", "cd E:\\E\\Project; git status",
+    "Get-Content STATE.md 2>$null", "Set-Content -Path $env:TEMP\\x.txt -Value hi", "Remove-Item /tmp/x", "Copy-Item STATE.md /tmp/s.md", "New-Item -ItemType Directory -Path /tmp/d",
+    "git commit -m @'\nT-084: msg\n'@", "grep -n x STATE.md | head", "ls", "Get-Content STATE.md | Select-String x | Measure-Object", "echo hi > $null", "Write-Output \"a (b) c\"",
+]
+
+
+class AllowlistRules(unittest.TestCase):
+    def test_counts(self):
+        self.assertGreaterEqual(len(BLOCKED), 65)             # the 65 old ones are untouched
+        self.assertGreaterEqual(len(BLOCKED_T084), 100)
+        self.assertGreaterEqual(len(PS_BLOCKED), 40)
+
+    def test_unknown_or_unsafe_is_refused(self):
+        for cmd in BLOCKED_T084:
+            with self.subTest(cmd=cmd):
+                self.assertTrue(run_check(cmd), f"NOT blocked: {cmd!r}")
+
+    def test_safe_commands_pass(self):
+        for cmd in ALLOWED_T084:
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(run_check(cmd), f"falsely blocked: {cmd!r} -> {run_check(cmd)}")
+
+    def test_the_old_lists_still_hold_under_the_allowlist(self):
+        self.assertEqual([c for c in BLOCKED if not run_check(c)], [])
+        self.assertEqual([c for c in ALLOWED if run_check(c)], [])
+
+    def test_a_command_the_guard_cannot_read_is_refused_not_allowed(self):
+        real = G.check_segment
+        G.check_segment = lambda *a, **k: 1 / 0
+        try:
+            self.assertIn("could not read", G.check_command("ls"))
+        finally:
+            G.check_segment = real
+        deep = "echo x"
+        for _ in range(8):
+            deep = f'echo "$({deep})"'
+        self.assertIn("nested too deep", run_check(deep))                        # nested too deep = refused, not waved through
+
+    def test_refusal_names_the_reason(self):
+        self.assertIn("checkout", run_check("git checkout -- STATE.md"))
+        self.assertIn("node", run_check("node x.js"))
+        self.assertIn("redirect", run_check("echo x > STATE.md"))
+
+
+class PowerShellTool(unittest.TestCase):
+    def test_blocked(self):
+        for cmd in PS_BLOCKED:
+            with self.subTest(cmd=cmd):
+                self.assertTrue(G.check_command(cmd, ROOT, ps=True), f"NOT blocked: {cmd!r}")
+
+    def test_allowed(self):
+        for cmd in PS_ALLOWED:
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(G.check_command(cmd, ROOT, ps=True), f"falsely blocked: {cmd!r} -> {G.check_command(cmd, ROOT, ps=True)}")
+
+    def call(self, command, tool="PowerShell", argv=None):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            rc = G.main(json.dumps({"tool_name": tool, "tool_input": {"command": command}}), log=lambda _l: None, argv=argv)
+        return rc, err.getvalue()
+
+    def test_hook_uses_the_powershell_rules_for_the_powershell_tool(self):
+        self.assertEqual(self.call("Get-Content STATE.md")[0], 0)
+        rc, err = self.call("Set-Content STATE.md x")
+        self.assertEqual(rc, 2)
+        self.assertEqual(len(err.strip().splitlines()), 1)
+        self.assertEqual(self.call("Get-Content STATE.md", tool="Bash")[0], 2)           # Get-Content is not a Bash program
+        self.assertEqual(self.call("Get-Content STATE.md", tool="Bash", argv=["--powershell"])[0], 0)
+
+    def test_settings_has_a_powershell_matcher_with_the_same_guard(self):
+        s = json.loads((ROOT / ".claude" / "settings.json").read_text(encoding="utf-8"))
+        entries = [e for e in s["hooks"]["PreToolUse"] if e["matcher"] == "PowerShell"]
+        self.assertEqual(len(entries), 1)
+        args = " ".join(entries[0]["hooks"][0]["args"])
+        self.assertIn("bash_guard.py", args)
+        self.assertIn("--powershell", args)
+
+
+class Worktrees(unittest.TestCase):
+    """A worktree session must not write into the main checkout (or its own project folder)."""
+
+    def setUp(self):
+        self.base = Path(tempfile.mkdtemp(prefix="t084_")).resolve()
+        self.main = (self.base / "main").as_posix()
+        self.wt = (self.base / "main" / ".claude" / "worktrees" / "w1").as_posix()
+        self.other = (self.base / "scratch").as_posix()
+        self.saved = G._PROT
+        G._PROT = [G._norm(self.main).lower(), G._norm(self.wt).lower()]
+
+    def tearDown(self):
+        G._PROT = self.saved
+        shutil_rmtree(self.base)
+
+    def test_writes_into_main_are_refused_from_a_worktree(self):
+        m = self.main
+        for cmd in [f"rm {m}/STATE.md", f"rm -rf {m}/docs", f"cp /dev/null {m}/STATE.md", f"cp {self.other}/a {m}/STATE.md", f"mv {m}/a {m}/b",
+                    f"mv {self.other}/a {m}/b", f"dd if=/dev/zero of={m}/x", f"touch {m}/n", f"echo x > {m}/STATE.md", f"echo x >> {m}/STATE.md",
+                    f"echo x | tee {m}/s", f"mkdir {m}/d", f"sed -i s/a/b/ {m}/STATE.md", f"truncate -s 0 {m}/STATE.md", f"cd {m} && rm STATE.md",
+                    f"rm {self.wt}/STATE.md", f"touch {self.wt}/n", f"echo x > {self.wt}/n", f"cp {self.other}/a {self.wt}/b"]:
+            with self.subTest(cmd=cmd):
+                self.assertTrue(G.check_command(cmd, self.wt), f"NOT blocked: {cmd!r}")
+
+    def test_powershell_writes_into_main_are_refused(self):
+        m = self.main
+        for cmd in [f"Set-Content {m}/STATE.md x", f"Remove-Item {m}/STATE.md", f"Copy-Item {self.other}/a {m}/b", f"Move-Item {m}/a {m}/b", f"New-Item {m}/n",
+                    f"Out-File -FilePath {m}/n"]:
+            with self.subTest(cmd=cmd):
+                self.assertTrue(G.check_command(cmd, self.wt, ps=True), f"NOT blocked: {cmd!r}")
+
+    def test_other_temp_folders_are_still_fine(self):
+        o = self.other
+        for cmd in [f"rm -rf {o}/x", f"cp {self.main}/STATE.md {o}/s.md", f"mv {o}/a {o}/b", f"touch {o}/n", f"echo x > {o}/n", f"mkdir -p {o}/d"]:
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(G.check_command(cmd, self.wt), f"falsely blocked: {cmd!r}")
+
+    def test_main_checkout_is_found_from_git(self):
+        try:
+            out = subprocess.run(["git", "rev-parse", "--git-common-dir"], cwd=str(ROOT), capture_output=True, text=True, timeout=15).stdout.strip()
+        except Exception:
+            self.skipTest("git is not available")
+        if not out:
+            self.skipTest("not a git checkout")
+        common = Path(out) if Path(out).is_absolute() else ROOT / out
+        G._PROT = None
+        try:
+            roots = G.protected_roots()
+        finally:
+            G._PROT = [G._norm(self.main).lower(), G._norm(self.wt).lower()]
+        self.assertIn(G._norm(ROOT).lower().rstrip("/"), roots)
+        if common.resolve().name.lower() == ".git":
+            self.assertIn(G._norm(common.resolve().parent).lower().rstrip("/"), roots)
 
 
 if __name__ == "__main__":

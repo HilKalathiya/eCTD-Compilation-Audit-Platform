@@ -1,5 +1,10 @@
 ﻿# STATE (newest first; Claude Code keeps this <= 40 lines; Hil re-uploads it to the Claude Project after each milestone)
 
+## 2026-12-01 — T-084 (tooling: guard = allowlist, worktrees, PowerShell) — done (suite line last)
+- **`tools/bash_guard.py` is now an ALLOWLIST** (Bash + PowerShell tools): every segment's program must be on the list (git status/log/diff/show/ls-files/rev-parse/add/commit/push/fetch/branch-list, python <file.py>/-m, grep/cat/head/tail/ls/find ..., docker ps/compose ps|up, ollama list|ps, pip list|show); else refused with a reason. Writers (cp/mv/rm/touch/mkdir/dd/tee/sed -i, Set-Content ...) run only into the temp allowlist and never inside a protected root (project folder + main checkout, so a worktree cannot touch main). Unreadable command = refused (fail closed).
+- **PowerShell matcher** added in `.claude/settings.json` (same script, `--powershell`): Get-*, Select-String, Test-Path, Measure-Object, Write-Output + allowlisted programs only. Replay test now reads the committed `tests/fixtures/guard_replay.txt`. Live check (new session) still to do.
+- **Full suite:** 1183 tests OK (426 s), FLAGS none.
+
 ## 2026-12-01 — T-083 (tooling: block shell file writes) — done, PARTIAL (see Open)
 - **New hook** `tools/bash_guard.py` (PreToolUse, matcher Bash): refuses shell writes in the repo (redirects, sed/perl -i, tee, cp/mv/rm/dd/truncate/touch, python open('w')/write_text, PowerShell Set-Content etc.); logs `BLOCKED <reason> <command>` to `.brain/activity.log`; bad JSON = allow + "guard error". 20 tests in `tests/test_bash_guard.py` (>=60 blocked, >=45 allowed, history replay: only 2 known bad). Demo leftovers done (`--root` hint; failed run removes its empty folders).
 - **Open:** `watch.py status` BLOCKED count needs a watch.py edit (frozen, not on the card); Hil to delete empty `evidence/T-082/nocsv`; live check in a new session. PowerShell tool is not covered (card said Bash only).

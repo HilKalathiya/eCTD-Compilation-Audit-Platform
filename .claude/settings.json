@@ -40,6 +40,20 @@
             "timeout": 10
           }
         ]
+      },
+      {
+        "matcher": "PowerShell",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python",
+            "args": [
+              "${CLAUDE_PROJECT_DIR}/tools/bash_guard.py",
+              "--powershell"
+            ],
+            "timeout": 10
+          }
+        ]
       }
     ],
     "PostToolUse": [

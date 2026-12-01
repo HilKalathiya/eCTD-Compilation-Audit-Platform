@@ -1,0 +1,52 @@
+NO	cd /e/E/Project && python tools/watch.py status 2>&1 | head -80; (curl -s -m 3 http://localhost:7474 >/dev/null && echo NEO4J_HTTP_UP) || echo NEO4J_HTTP_DOWN
+NO	cd /e/E/Project && awk 'f; /T02:37:39/{f=1}' .brain/activity.log | grep -av "^2026-12-01T09:5" | cut -c1-260; docker ps --format '{{.Names}} {{.Status}}' 2>&1
+NO	cd /e/E/Project && python tools/watch.py status 2>&1 | grep '^ !' | grep -v 'evidence/T-077/classmate/' ; echo ---; grep -c . .brain/activity.log; awk '/T-078/{f=1} f' .brain/activity.log | grep -nE "sed -i|tee |>> |<<|python -c|python - " | grep -vE "09:5[0-9]" | cut -c1-220 | head -40
+NO	ls ectd_engine/ledger ectd_engine/db tests | head -50; python -c "import psycopg;print(psycopg.__version__)"; head -40 ectd_engine/db/migrate.py
+NO	ls tests | grep -i ledger; du -sh evidence | tail -1; find evidence -type f | wc -l; python -c "import pytest;print(pytest.__version__)"; sed -n 270,290p tools/demo_checkpoint_a.py; grep -n "CSV_PATH" tools/demo_checkpoint_a.py | head -20
+NO	for c in "rm /e/E/Project/STATE.md" "cp /tmp/x /e/E/Project/STATE.md"; do printf '{"tool_name":"Bash","tool_input":{"command":"%s"}}' "$c" | CLAUDE_PROJECT_DIR="$PWD" python -I -c "import sys;sys.path.insert(0,r'E:/E/Project/tools');import bash_guard as G;print(repr(sys.argv[1]),'rc=',G.main(log=lambda l:None))" "$c"; done
+NO	head -c 1500 STATE.md; echo ----; grep -c " Bash " .brain/activity.log; grep -E "^\S+ Bash " .brain/activity.log | tail -300 | cut -c1-170 | awk '{ $1=""; print }' | sort | uniq -c | sort -rn | head -80; git status -sb | head -3; git rev-parse --git-common-dir; git worktree list
+OK	cd /e/E/Project && cat -n docs/CHECKPOINT_A.md; echo ======; cat -n learn/LEARN_T-076.md; echo =====; cat -n docs/CLASSMATE_TEST.md
+OK	cd /e/E/Project && sed -i 's/ return len(hits)/ return hits/' "$TEMP/t076_verify/plant.py" && python "$TEMP/t076_verify/plant.py"
+OK	cd /e/E/Project && grep -n "sabotage\|def test\|class " tests/test_demo_checkpoint_a.py; python -m unittest tests.test_demo_checkpoint_a -v 2>&1 | tail -15
+OK	cd /e/E/Project && git diff ec251ca 547540f -- tests/test_demo_checkpoint_a.py | grep -E "^[-+]" | grep -v "^+++\|^---" | head -90; sed -n 105,140p tests/test_demo_checkpoint_a.py; git diff --stat ec251ca 547540f -- tests/ | tail -3
+OK	cd /e/E/Project && python tools/watch.py status --tests --timeout 1200 > "$TEMP/t076_verify/suite.txt" 2>&1; echo exit=$? >> "$TEMP/t076_verify/suite.txt"
+OK	grep -nE "Ran |OK|FAILED|ERROR|FAIL:|exit=|TESTS|tests" "$TEMP/t076_verify/suite.txt" | head -20; tail -5 "$TEMP/t076_verify/suite.txt"
+OK	python tools/watch.py task T-077 "tools/demo_checkpoint_a.py" "tests/test_demo_checkpoint_a*.py" "docs/CHECKPOINT_A.md" "docs/CLASSMATE_TEST.md" "learn/LEARN_T-077.md" "evidence/T-077/**" "STATE.md" 2>&1 | tail -5; git log -1 --format=%h; (docker ps 2>&1 | head -3)
+OK	grep -n "M23_LABEL *=" -r ectd_engine | head; grep -n "def make_paragraph" -A25 ectd_engine/render/html.py; grep -n "def finish" -A15 ectd_engine/render/html.py; grep -n "def _row_html" -A12 ectd_engine/render/html.py
+OK	python tools/demo_checkpoint_a.py --out evidence/T-077/mock1 --mock --log evidence/T-077/mock1_console.txt 2>&1 | tail -40
+OK	python -m unittest tests.test_demo_checkpoint_a 2>&1 | tail -30
+OK	python -m unittest tests.test_classmate_kit 2>&1 | grep -E "^(Ran|OK|FAILED|ERROR|FAIL)"
+OK	python -m unittest tests.test_demo_checkpoint_a.CheckOneDocx 2>&1 | grep -o "REJECTED.*" | head -6 | cut -c1-260
+OK	python -m unittest tests.test_demo_checkpoint_a 2>&1 | tail -4 | cut -c1-200; python tools/demo_checkpoint_a.py --check-docx evidence/T-076/classmate/kit1/for_classmate/M23.docx --kit evidence/T-076/classmate/kit1 | cut -c1-200
+OK	grep -n -i "lek" docs/CHECKPOINT_A.md docs/CLASSMATE_TEST.md learn/LEARN_T-076.md | cut -c1-200; grep -n "run1\|run2" docs/CHECKPOINT_A.md | cut -c1-160
+OK	grep -n "T-076" STATE.md | head -5; sed -n 1,12p STATE.md | cut -c1-220
+OK	ls .env >/dev/null 2>&1 && echo env-ok; docker compose --profile graph up -d neo4j 2>&1 | tail -5; docker ps --format "{{.Names}} {{.Status}}"
+OK	python tools/watch.py status --tests --timeout 1200 2>&1 | tail -40 | cut -c1-220
+OK	cat "C:/Users/USER/AppData/Local/Temp/claude/e63bb74321af88fa/1ee91480-d850-484d-bbaf-3c71df8f4291/tasks/ba35qg9ev.output" | tail -25 | cut -c1-240
+OK	ls -la "C:/Users/USER/AppData/Local/Temp/claude/e63bb74321af88fa/1ee91480-d850-484d-bbaf-3c71df8f4291/tasks/" | tail -5; ps -ef | grep -i "watch.py\|unittest" | head -5; python tools/watch.py status --tests --timeout 1200 2>&1 | tail -30 | cut -c1-240
+OK	docker compose --profile db --profile graph up -d 2>&1 | tail -4; for i in $(seq 1 24); do s=$(docker ps --format "{{.Names}}={{.Status}}" | tr '\n' ' '); echo "$s" | grep -q "starting" || break; sleep 5; done; echo "$s"
+OK	python tools/watch.py status --tests --timeout 1200 2>&1 | grep -E "^ Ran |^ OK|FAILED|FAILING|flag|FLAG" | head -20 | cut -c1-240
+OK	python tools/watch.py status 2>&1 | grep -i "flag\|changed with no" | grep -v "evidence/T-077" | head -8 | cut -c1-200; git status --short | cut -c1-120
+OK	python tools/demo_checkpoint_a.py --out evidence/T-077/run1 --log evidence/T-077/run1_console.txt 2>&1 | grep -vE "^\s+sha256" | tail -45 | cut -c1-230
+OK	docker ps --format "{{.Names}} {{.Status}}"; python tools/watch.py status --tests --timeout 1200 2>&1 | grep -E "^ Ran |^ OK|FAILED|FAILING|FLAGS" | head -8 | cut -c1-200
+OK	cd /e/E/Project && git status -sb | head -5 && git log --format='%h %an <%ae> | %cn <%ce> | %s' -6 && git rev-parse HEAD origin/main && git log 547540f..HEAD --format='%B' | grep -iE 'co-authored|claude' ; echo "---files"; git diff --name-only 547540f HEAD; ls evidence/T-077 evidence/T-077/run1 2>&1 | head -40
+OK	cd /e/E/Project && cat docs/CLASSMATE_TEST.md; echo ======; cat learn/LEARN_T-077.md; echo =====; cat evidence/T-077/real_gemma_run_not_done.txt | head -20; echo ====; cat evidence/T-077/run1/demo_result.json | head -60; wc -l tools/demo_checkpoint_a.py tests/test_demo_checkpoint_a.py docs/CHECKPOINT_A.md
+OK	cd /e/E/Project && sed -n 30,46p tools/demo_checkpoint_a.py; echo ...; sed -n 120,178p tools/demo_checkpoint_a.py; echo ...; sed -n 240,266p tools/demo_checkpoint_a.py
+OK	cd /e/E/Project && docker ps --format "{{.Names}} {{.Status}}" 2>&1 | head; python tools/watch.py status --tests --timeout 1200 > "$TEMP/t077_verify/suite.txt" 2>&1; echo EXIT $?
+OK	cd /e/E/Project && grep -n "SPEC-LEK\|spec_row\|\\\\t\|tab\|row_re\|SPEC_ROW\|re.compile" ectd_engine/summary/crosscheck.py | head -30; git log --oneline -3 -- ectd_engine/summary/crosscheck.py
+OK	cd /e/E/Project && grep -o "In illustrative demonstration data, stability was demonstrated[^.]*" evidence/T-077/run1/draft/render_4/M23.html | head -2; sha256sum evidence/T-077/run1/draft/render_*/M23.html evidence/T-077/run1/draft/render_*/M23.docx | cut -c1-20,66-; python tools/classmate_kit.py prepare --help 2>&1 | head -15
+OK	cd /e/E/Project && python -c " ⏎ import csv,collections ⏎ c=collections.Counter(r['fact_id'].split('|')[2]+'|'+r['fact_id'].split('|')[3] for r in csv.DictReader(open('evidence/T-077/run1/draft/render_4/crosscheck.csv',encoding='utf-8-sig')) if r['format']=='html' and r['fact_id'].startswith('M23-STAT')) ⏎ print(c)"
+OK	cd /e/E/Project/classmate_test && for i in 01 02 03 04 05 06 07 08 09 10; do echo "=== Edit${i}_result"; cut -c1-230 Edit${i}_result.txt; done
+OK	python -m unittest tests.test_classmate_kit_t078 tests.test_demo_checkpoint_a 2>&1 | tail -25 | cut -c1-300
+OK	python tools/demo_checkpoint_a.py --check-docx evidence/checkpoint_a/classmate/Edit10.docx --kit evidence/checkpoint_a/classmate/kit1 | sed -n 2p; docker ps --format "{{.Names}} {{.Status}}" 2>&1 | head -3
+OK	for i in $(seq 1 30); do docker ps --format "{{.Status}}" 2>/dev/null | grep -q starting || { n=$(docker ps -q 2>/dev/null | wc -l); [ "$n" -ge 2 ] && break; }; sleep 5; done; docker ps --format "{{.Names}}={{.Status}}"
+OK	git status -sb | head -40 && git status --porcelain | wc -l
+OK	cd /e/E/Project && git diff --stat=200 5525163 HEAD | head -50; git status --porcelain --ignored | grep -i classmate; git ls-files | grep -i classmate_test | head
+OK	cd /e/E/Project/evidence/checkpoint_a/classmate && cat "acctual change my classmate did.txt"; for f in Edit*_result.txt; do echo "=== $f"; cat "$f"; done
+OK	cd /e/E/Project && diff -r evidence/T-077/classmate/kit1 evidence/checkpoint_a/classmate/kit1 && echo kits identical; git ls-files | grep -i seva; ls docs/Seva.rar 2>&1; python tools/watch.py status 2>&1 | head -80
+OK	cd /e/E/Project && git log -3 --format='%h %ad | %cd | %s' --date=iso; git show --stat 21d4932 | tail -3; git show 21d4932 --format=%B -s
+OK	python tools/watch.py task T-079 "evidence/video/**" "docs/CHECKPOINT_A.md" "STATE.md" "learn/LEARN_T-079.md"; ls -la evidence/video; find evidence/video -name '~$*'; git config user.email; grep -n -i "video\|item 8\|^8" docs/CHECKPOINT_A.md | head -20; grep -n -i "Edit01\|classmate_test" STATE.md
+OK	printf '\n- term = plain meaning\n' >/dev/null; tail -3 learn/GLOSSARY.md
+OK	cd /e/E/Project && git fetch origin 2>&1 | tail -2; git status -sb | head -5; git log --format='%H %an <%ae> | %cn <%ce> | %s' -3; echo ---; git log -1 --format=%B; echo ---; git diff --stat 21d4932 HEAD; echo; git rev-parse HEAD origin/main
+OK	cd /e/E/Project && grep -n -i -E 'gemma|66|traced|model' evidence/video/run1_console.txt | head; echo ---; python tools/watch.py status 2>&1 | head -80
+OK	cd /e/E/Project && grep -a -n '^2026-12-01T16:\(1[2-9]\|2[01]\)' .brain/activity.log | cut -c1-1200
