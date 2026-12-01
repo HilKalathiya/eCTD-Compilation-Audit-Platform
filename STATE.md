@@ -1,5 +1,10 @@
 ﻿# STATE (newest first; Claude Code keeps this <= 40 lines; Hil re-uploads it to the Claude Project after each milestone)
 
+## 2026-12-01 — T-083 (tooling: block shell file writes) — done, PARTIAL (see Open)
+- **New hook** `tools/bash_guard.py` (PreToolUse, matcher Bash): refuses shell writes in the repo (redirects, sed/perl -i, tee, cp/mv/rm/dd/truncate/touch, python open('w')/write_text, PowerShell Set-Content etc.); logs `BLOCKED <reason> <command>` to `.brain/activity.log`; bad JSON = allow + "guard error". 20 tests in `tests/test_bash_guard.py` (>=60 blocked, >=45 allowed, history replay: only 2 known bad). Demo leftovers done (`--root` hint; failed run removes its empty folders).
+- **Open:** `watch.py status` BLOCKED count needs a watch.py edit (frozen, not on the card); Hil to delete empty `evidence/T-082/nocsv`; live check in a new session. PowerShell tool is not covered (card said Bash only).
+- **Full suite:** 1167 tests OK (488 s), FLAGS none.
+
 ## 2026-12-01 — T-082 (C4.2 fix: clean up the ledger wiring) — done (full-suite line last)
 - **Relative paths:** RENDER now stores paths relative to the repo root (forward slashes); no drive letter, no user folder. Old T-081 rows keep their absolute paths and `verify --run` still reads them (`evidence/T-081/mock1` verifies, exit 0). New `verify --root DIR` for runs outside the repo.
 - **Missing input:** RUN_START is written first (`input_csv_sha256` = `MISSING`), then RUN_END FAILED; one error line on stderr, exit 1, no traceback (with and without `--ledger`).

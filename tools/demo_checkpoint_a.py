@@ -336,6 +336,10 @@ def main(argv=None, plant_number=plant_wrong_number, plant_draft=plant_digit_dra
         except Exception as e:  # database down, key missing: say so before any folder is made
             print(f"ledger not available: {e}", file=sys.stderr)
             return 2
+    created, p = [], out
+    while not p.exists():                                       # folders this run makes (child first), so a failed run can tidy them
+        created.append(p)
+        p = p.parent
     out.mkdir(parents=True)
     say, results = Say(args.log), {}
     rc = None
@@ -350,6 +354,12 @@ def main(argv=None, plant_number=plant_wrong_number, plant_draft=plant_digit_dra
                 led.close()
         say.close()
         CSV_PATH = SF.DEFAULT_CSV                                   # a --csv choice is for this run only
+        if rc != 0:                                                 # failed run: remove the folders it created if they are still EMPTY (rmdir never deletes files)
+            for d in created:
+                try:
+                    d.rmdir()
+                except OSError:
+                    break
 
 
 def _facts_and_stats(args, say, results):
@@ -412,7 +422,9 @@ def _run(args, out, say, results, plant_number, plant_draft, led=None):
         say("*** SYNTHETIC MODE: the numbers are invented test data, not the CSV. The default mode (no --synthetic) uses the CSV. ***")
     model_name = "mock" if args.mock else args.model
     if led:
-        say("LEDGER ON: run id %s (check it later with: python -m ectd_engine.ledger verify --run %s)" % (led.run_id, led.run_id))
+        outside = ROOT not in Path(out).resolve().parents      # a run folder outside the repo: verify needs --root (the folder holding --out)
+        say("LEDGER ON: run id %s (check it later with: python -m ectd_engine.ledger verify --run %s%s)"
+            % (led.run_id, led.run_id, ' --root "%s"' % Path(out).resolve().parent if outside else ""))
         led.run_start(None if args.synthetic else CSV_PATH, "mock" if args.mock else "real", model_name)   # written first, even if the CSV is missing
     if not args.synthetic:
         try:
