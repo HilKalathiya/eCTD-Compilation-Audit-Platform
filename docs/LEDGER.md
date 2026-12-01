@@ -73,4 +73,10 @@ A run that stops midway still writes RUN_END status FAILED (try/finally) and is 
 | (e) run stopped midway | `RUN_INCOMPLETE` (status FAILED) |
 | (f) a second RUN_END injected | `RUN_END_DUPLICATE` |
 
-Limits: events are written as the run goes, but the WRITER_CALL / VALIDATOR / GRAPH_WRITTEN rows are written right after the writer loop ends, not draft by draft. If the frozen prompt file is ever changed on purpose, old runs will fail `PROMPT_HASH_MISMATCH` (that is the point of "frozen"). Moving a run folder breaks the RENDER paths. No e-signature or meaning fields (C4.4), no Langfuse (C4.3).
+### Clean-up (T-082)
+- **Relative paths.** RENDER stores `html_path` / `docx_path` relative to the repo root with forward slashes (for a run folder outside the repo: relative to the folder that holds `--out`), so the logbook never leaks drive letters or your user folder. `verify --run` resolves them from the repo root (`--root DIR` to change it). Rows written by T-081 hold absolute paths; they are append-only, stay as they are, and `verify` still reads them.
+- **Missing input.** RUN_START is written before the input file is trusted. A missing or unreadable CSV gives RUN_START with `input_csv_sha256` = `MISSING`, then RUN_END `FAILED`, one plain error line, exit 1, no traceback. `verify --run` then says `RUN_INCOMPLETE`.
+- **`ledger_anchors/` is committed to git.** Anchors are the outside witness: the database and the key sit on this PC, but git history (and GitHub's push timestamps) holds a second copy of each pinned hash that someone with only database rights cannot change. They hold a hash and a key fingerprint, never the key. Never commit the key.
+- **Tamper tests touch copies only.** Every tamper test uses a throw-away table, key, anchor folder and output folder in a temp directory. `tests/test_ledger_run_safety.py` runs them and checks that every file under `evidence/` and `ledger_anchors/` has the same hash afterwards.
+
+Limits: events are written as the run goes, but the WRITER_CALL / VALIDATOR / GRAPH_WRITTEN rows are written right after the writer loop ends, not draft by draft. If the frozen prompt file is ever changed on purpose, old runs will fail `PROMPT_HASH_MISMATCH` (that is the point of "frozen"). Moving a run folder away from its base folder breaks the RENDER paths. No e-signature or meaning fields (C4.4), no Langfuse (C4.3).

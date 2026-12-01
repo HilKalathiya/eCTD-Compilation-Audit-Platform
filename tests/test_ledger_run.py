@@ -3,6 +3,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -51,7 +52,7 @@ class RunBase(unittest.TestCase):
             p.write_text(text, encoding="utf-8")
 
     def ledger(self, run_id=None):
-        return R.RunLedger(self.conn, self.key, run_id, self.table, self.anchors)
+        return R.RunLedger(self.conn, self.key, run_id, self.table, self.anchors, base=self.tmp)
 
     def make_run(self, skip=(), end="COMPLETED", fail_after=None, run_id=None):
         """Write a whole run through the real RunLedger. skip = event names left out; end=None = no RUN_END (killed hard)."""
@@ -76,7 +77,7 @@ class RunBase(unittest.TestCase):
         return led
 
     def check(self, led, prompt_file=None):
-        return R.verify_run(self.conn, self.key, led.run_id, self.table, self.anchors, prompt_file)
+        return R.verify_run(self.conn, self.key, led.run_id, self.table, self.anchors, prompt_file, base=self.tmp)
 
     def dba(self, statement, params=()):
         t = sql.Identifier(self.table)
@@ -196,7 +197,7 @@ class PlantedRunCases(RunBase):
         run_id = json.loads(core.fetch_rows(self.conn, self.table)[-2][4])["run_id"]
         end = core.fetch_rows(self.conn, self.table)[-1]
         self.assertEqual((end[3], json.loads(end[4])["status"]), ("RUN_END", "FAILED"))
-        res = R.verify_run(self.conn, self.key, run_id, self.table, self.anchors)
+        res = R.verify_run(self.conn, self.key, run_id, self.table, self.anchors, base=self.tmp)
         self.assertReason(res, R.RUN_INCOMPLETE, "FAILED")
         self.assertTrue((self.anchors / f"{end[0]}.json").is_file(), "a failed run is anchored too")
 
@@ -236,7 +237,7 @@ class DemoWithLedger(RunBase):
 
     def cli(self, *args):
         p = subprocess.run([sys.executable, "-m", "ectd_engine.ledger", "--table", self.table, "--anchors", str(self.anchors),
-                            "--key-file", str(self.key_file), *args], cwd=REPO, capture_output=True, text=True, timeout=300)
+                            "--key-file", str(self.key_file), *args, *(["--root", str(self.tmp)] if args[:1] == ("verify",) and "--run" in args else [])], cwd=REPO, capture_output=True, text=True, timeout=300)
         return p.returncode, p.stdout + p.stderr
 
     def test_mock_run_end_to_end_then_verify_then_a_hand_edit(self):
@@ -271,7 +272,62 @@ class DemoWithLedger(RunBase):
         rows = core.fetch_rows(self.conn, self.table)
         self.assertEqual((rows[-1][3], json.loads(rows[-1][4])["status"]), ("RUN_END", "FAILED"))
         run_id = json.loads(rows[-1][4])["run_id"]
-        self.assertEqual(R.verify_run(self.conn, self.key, run_id, self.table, self.anchors).reason, R.RUN_INCOMPLETE)
+        self.assertEqual(R.verify_run(self.conn, self.key, run_id, self.table, self.anchors, base=self.tmp).reason, R.RUN_INCOMPLETE)
+
+    def test_a_missing_csv_writes_run_start_missing_then_failed_with_one_plain_line(self):
+        from tools import demo_checkpoint_a as D
+        out, err = self.tmp / "demo_nocsv", io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            code = D.main(["--out", str(out), "--mock", "--csv", str(self.tmp / "nosuch.csv"), "--ledger", "--ledger-table", self.table,
+                           "--ledger-anchors", str(self.anchors), "--ledger-key-file", str(self.key_file)])
+        self.assertEqual(code, 1)
+        lines = err.getvalue().strip().splitlines()
+        self.assertEqual(len(lines), 1, err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+        rows = core.fetch_rows(self.conn, self.table)
+        self.assertEqual([r[3] for r in rows[-2:]], ["RUN_START", "RUN_END"])
+        self.assertEqual(json.loads(rows[-2][4])["input_csv_sha256"], "MISSING")
+        self.assertEqual(json.loads(rows[-1][4])["status"], "FAILED")
+
+    def test_missing_csv_from_the_command_line_exits_1_without_a_traceback(self):
+        p = subprocess.run([sys.executable, "tools/demo_checkpoint_a.py", "--out", str(self.tmp / "cli_nocsv"), "--mock", "--csv", "nosuch.csv"],
+                           cwd=REPO, capture_output=True, text=True, timeout=300)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertNotIn("Traceback", p.stdout + p.stderr)
+        self.assertEqual(len(p.stderr.strip().splitlines()), 1, p.stderr)
+
+    def test_new_rows_hold_no_drive_letter_and_no_user_folder(self):
+        code, text, out = self.run_demo()
+        self.assertEqual(code, 0, text)
+        run_id = json.loads((out / "demo_result.json").read_text(encoding="utf-8"))["ledger_run_id"]
+        payloads = [r[4] for r in core.fetch_rows(self.conn, self.table) if json.loads(r[4]).get("run_id") == run_id]
+        render = json.loads(next(p for p in payloads if '"html_path"' in p))
+        self.assertEqual(render["html_path"], "demo_out/draft/render_1/M23.html")
+        blob = "\n".join(payloads)
+        self.assertIsNone(re.search(r"[A-Za-z]:[\\/]", blob.replace("\\\\", "\\")), blob)
+        self.assertNotIn("\\", blob.replace("\\\\", "\\").replace("\\n", ""))
+        for part in {os.path.expanduser("~"), os.environ.get("USERPROFILE", ""), os.environ.get("USERNAME", "")} - {""}:
+            self.assertNotIn(part.replace("\\", "\\\\"), blob)
+            self.assertNotIn(part, blob)
+
+    def test_old_rows_with_absolute_paths_are_still_read(self):
+        led = self.ledger()
+        attempts = [{"unit_id": "u1", "draft": 1, "text": "t", "passed": True, "gates": []}]
+        led.run_start(self.csv, "mock", "mock")
+        led.facts_loaded({"f1": {"value_text": "5"}})
+        led.graph_written(self.snap, 1, 1)
+        led.writer_calls(attempts, "mock")
+        led.validator(attempts, True)
+        led.event("RENDER", {"html_path": str(self.html.resolve()), "html_sha256": R.sha_file(self.html),
+                             "docx_path": str(self.docx.resolve()), "docx_sha256": R.sha_file(self.docx)})
+        led.crosscheck(True, {})
+        led.end("COMPLETED")
+        self.assertTrue(self.check(led).ok)
+
+    def test_render_outside_the_base_folder_is_refused(self):
+        led = self.ledger()
+        with self.assertRaises(core.LedgerError):
+            led.render(self.html, REPO / "STATE.md")
 
     def test_check_docx_with_ledger_needs_run_and_actor(self):
         from tools import demo_checkpoint_a as D

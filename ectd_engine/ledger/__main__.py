@@ -20,6 +20,7 @@ def build_parser():
     sub.add_parser("anchor", help="pin the newest row in a write-once file (verifies first)")
     v = sub.add_parser("verify", help="check hashes, signatures, order and anchors")
     v.add_argument("--run", default=None, help="also check that this run is complete, in order, anchored, and its files unchanged")
+    v.add_argument("--root", default=None, help="with --run: the folder the RENDER paths are relative to (default: the repo root)")
     return p
 
 
@@ -46,7 +47,7 @@ def main(argv=None):
             key = core.load_key(args.key_file)
             if args.run:
                 from ectd_engine.ledger import run as ledger_run
-                res = ledger_run.verify_run(conn, key, args.run, args.table, args.anchors)
+                res = ledger_run.verify_run(conn, key, args.run, args.table, args.anchors, base=args.root)
             else:
                 res = core.verify(conn, key, args.table, args.anchors)
             if res.ok:

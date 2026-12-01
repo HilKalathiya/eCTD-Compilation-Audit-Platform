@@ -1,5 +1,13 @@
 ﻿# STATE (newest first; Claude Code keeps this <= 40 lines; Hil re-uploads it to the Claude Project after each milestone)
 
+## 2026-12-01 — T-082 (C4.2 fix: clean up the ledger wiring) — done (full-suite line last)
+- **Relative paths:** RENDER now stores paths relative to the repo root (forward slashes); no drive letter, no user folder. Old T-081 rows keep their absolute paths and `verify --run` still reads them (`evidence/T-081/mock1` verifies, exit 0). New `verify --root DIR` for runs outside the repo.
+- **Missing input:** RUN_START is written first (`input_csv_sha256` = `MISSING`), then RUN_END FAILED; one error line on stderr, exit 1, no traceback (with and without `--ledger`).
+- **`ledger_anchors/` is committed** (outside witness; why in `docs/LEDGER.md`). **Tamper tests:** `tests/test_ledger_run_safety.py` runs them and checks every file under `evidence/` and `ledger_anchors/` is unchanged.
+- **New mock run:** `evidence/T-082/mock1` (run `run-a061f0bf8d02`): verify --run exit 0. CHECKPOINT_A.md line fixed.
+- **Decisions I made:** kept the payload key `input_csv_sha256` (card said csv_sha256; nothing reads it). A run folder outside the repo stores paths relative to the folder holding `--out`. A render file outside the base folder is refused. `evidence/T-082/nocsv` is an empty folder left by the missing-CSV check.
+- **Full suite (last):** `python tools/watch.py status --tests --timeout 1200`: **1147 tests OK (456 s)**; 31 flags, all under `evidence/T-082/**` (logged demo run).
+
 ## 2026-12-01 — T-081 (C4.2: ledger wired into one section run) — done
 - **Wired:** `python tools/demo_checkpoint_a.py --out <new> --mock --ledger` writes RUN_START, FACTS_LOADED, GRAPH_WRITTEN, WRITER_CALL (one per draft, model `mock` for mock), VALIDATOR, RENDER, CROSSCHECK, RUN_END (+ HUMAN_ACTION for `--check-docx ... --ledger --ledger-run ID --actor NAME`), all with `run_id`, hashes and counts only. RUN_END (COMPLETED or FAILED, try/finally) is always followed by an anchor. New `ectd_engine/ledger/run.py`; `verify --run <id>` = chain verify + events in order + one RUN_END + anchored + prompt hash = frozen `m23_prompt4.py` + html/docx still equal to RENDER hashes.
 - **Tests:** `tests/test_ledger_run.py` (22): 6 planted cases each with its own reason (`RUN_EVENT_MISSING`, `RUN_NOT_ENDED`, `PROMPT_HASH_MISMATCH`, `RENDER_MISMATCH`, `RUN_INCOMPLETE`, `RUN_END_DUPLICATE`) plus extras; mock demo end to end with a throw-away table; a stopped run ends FAILED.

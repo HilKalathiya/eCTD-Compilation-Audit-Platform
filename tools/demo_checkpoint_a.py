@@ -331,7 +331,8 @@ def main(argv=None, plant_number=plant_wrong_number, plant_draft=plant_digit_dra
     if args.ledger:
         from ectd_engine.ledger import run as ledger_run
         try:
-            led = ledger_run.RunLedger.open(**led_kw)
+            # paths in the ledger are relative to the repo root; for a run folder outside the repo, to the folder that holds --out
+            led = ledger_run.RunLedger.open(base=None if ROOT in out.resolve().parents else out.resolve().parent, **led_kw)
         except Exception as e:  # database down, key missing: say so before any folder is made
             print(f"ledger not available: {e}", file=sys.stderr)
             return 2
@@ -412,7 +413,14 @@ def _run(args, out, say, results, plant_number, plant_draft, led=None):
     model_name = "mock" if args.mock else args.model
     if led:
         say("LEDGER ON: run id %s (check it later with: python -m ectd_engine.ledger verify --run %s)" % (led.run_id, led.run_id))
-        led.run_start(None if args.synthetic else CSV_PATH, "mock" if args.mock else "real", model_name)
+        led.run_start(None if args.synthetic else CSV_PATH, "mock" if args.mock else "real", model_name)   # written first, even if the CSV is missing
+    if not args.synthetic:
+        try:
+            with open(CSV_PATH, "rb") as fh:
+                fh.read(1)
+        except OSError as e:
+            print(f"ERROR: cannot read the input CSV {CSV_PATH.name}: {e.strerror or e}", file=sys.stderr)
+            return 1
     task, rows, lines, links = _facts_and_stats(args, say, results)
     if led:
         led.facts_loaded(rows)

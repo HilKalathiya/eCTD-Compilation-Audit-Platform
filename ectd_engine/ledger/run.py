@@ -42,16 +42,29 @@ def code_commit():
         return "unknown"
 
 
+MISSING = "MISSING"
+
+
+def rel_path(path, base=None):
+    """A file path as stored in the ledger: relative to `base` (default: the repo root), forward slashes, no drive letter or user folder."""
+    base = Path(base or REPO_ROOT).resolve()
+    try:
+        return Path(path).resolve().relative_to(base).as_posix()
+    except ValueError as e:
+        raise core.LedgerError(f"{path} is not inside {base.name}; the ledger stores only paths relative to a base folder") from e
+
+
 class RunLedger:
     """Signs one run into the ledger. Every event carries run_id. Payloads hold hashes and counts, never document text."""
 
-    def __init__(self, conn, key, run_id=None, table=core.DEFAULT_TABLE, anchors_dir=None, actor="demo-script"):
+    def __init__(self, conn, key, run_id=None, table=core.DEFAULT_TABLE, anchors_dir=None, actor="demo-script", base=None):
         self.conn, self.key, self.table, self.anchors_dir, self.actor = conn, key, table, anchors_dir, actor
+        self.base = base                                    # paths in RENDER are stored relative to this (None = repo root)
         self.run_id = run_id or "run-" + os.urandom(6).hex()
         self.ended = False
 
     @classmethod
-    def open(cls, run_id=None, key_file=None, table=core.DEFAULT_TABLE, anchors_dir=None, actor="demo-script"):
+    def open(cls, run_id=None, key_file=None, table=core.DEFAULT_TABLE, anchors_dir=None, actor="demo-script", base=None):
         """Connect to the database and load the key. Raises if either is missing."""
         from ectd_engine.db import postgres
         conn = postgres.connect()
@@ -60,7 +73,7 @@ class RunLedger:
         except Exception:
             conn.close()
             raise
-        return cls(conn, key, run_id, table, anchors_dir, actor)
+        return cls(conn, key, run_id, table, anchors_dir, actor, base)
 
     def close(self):
         self.conn.close()
@@ -80,7 +93,15 @@ class RunLedger:
 
     # ---- the events of the chain ----
     def run_start(self, csv_path, mode, model):
-        self.event("RUN_START", {"code_commit": code_commit(), "input_csv_sha256": sha_file(csv_path) if csv_path else "n/a", "mode": mode, "model": model})
+        """RUN_START is written even if the input file is missing or unreadable (its hash is then "MISSING")."""
+        if not csv_path:
+            digest = "n/a"
+        else:
+            try:
+                digest = sha_file(csv_path)
+            except OSError:
+                digest = MISSING
+        self.event("RUN_START", {"code_commit": code_commit(), "input_csv_sha256": digest, "mode": mode, "model": model})
 
     def facts_loaded(self, rows):
         """Fact count + one hash over the sorted (fact id, value) pairs."""
@@ -113,7 +134,7 @@ class RunLedger:
                                  "rejected_drafts": sum(1 for a in attempts if not a.get("passed")), "units": len(last), "accepted": bool(accepted)})
 
     def render(self, html, docx):
-        self.event("RENDER", {"html_path": str(Path(html).resolve()), "html_sha256": sha_file(html), "docx_path": str(Path(docx).resolve()), "docx_sha256": sha_file(docx)})
+        self.event("RENDER", {"html_path": rel_path(html, self.base), "html_sha256": sha_file(html), "docx_path": rel_path(docx, self.base), "docx_sha256": sha_file(docx)})
 
     def crosscheck(self, passed, counts):
         """counts = dict of ints (checked/matched per format, traced n of total)."""
@@ -133,8 +154,10 @@ class RunLedger:
         self.anchor()
 
 
-def verify_run(conn, key, run_id, table=core.DEFAULT_TABLE, anchors_dir=None, prompt_file=None):
-    """Full chain verify, then the run: events present and in order, one RUN_END (COMPLETED), anchored, prompt hash = frozen file, files unchanged."""
+def verify_run(conn, key, run_id, table=core.DEFAULT_TABLE, anchors_dir=None, prompt_file=None, base=None):
+    """Full chain verify, then the run: events present and in order, one RUN_END (COMPLETED), anchored, prompt hash = frozen file, files unchanged.
+    RENDER paths are read from `base` (default: the repo root); old rows with absolute paths still work."""
+    base = Path(base or REPO_ROOT)
     res = core.verify(conn, key, table, anchors_dir)
     if not res.ok:
         return res
@@ -175,7 +198,7 @@ def verify_run(conn, key, run_id, table=core.DEFAULT_TABLE, anchors_dir=None, pr
             return bad(seq, PROMPT_HASH_MISMATCH, "WRITER_CALL prompt hash is not the hash of the frozen prompt file")
     render = next(e for e in events if e[1] == "RENDER")
     for kind in ("html", "docx"):
-        path = Path(render[2][f"{kind}_path"])
+        path = base / render[2][f"{kind}_path"]            # an old absolute path stays absolute here
         if not path.is_file():
             return bad(render[0], RENDER_MISMATCH, f"RENDER {kind} file is missing: {path}")
         if sha_file(path) != render[2][f"{kind}_sha256"]:
