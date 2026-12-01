@@ -43,6 +43,34 @@ Also tested: a clean chain of 1000 rows passes; no anchors, an empty ledger, and
 ## Limits, said plainly
 - Local stand-in for KMS, not a validated system (see top).
 - Someone who has **both** the key file and database admin rights can rewrite the chain, and can also rewrite anchors if they can change read-only files. Real protection needs a key service and anchors stored somewhere the admin cannot reach.
-- The last rows after the newest anchor can be removed without notice until the next `anchor`. Anchor often.
-- The tests use throw-away tables and a random key; the real `ledger_entries` table is not created by the tests.
-- **Not wired in yet**: the writer, gates and validator do not write to the ledger. That is C4.2.
+- **Tail gap: closed per run, still open between runs.** Every run ends with RUN_END and an automatic anchor, so a finished run cannot lose its tail silently. Rows written after the newest anchor by other means (e.g. a bare `append`) can still be removed without notice until the next `anchor`.
+- The tests use throw-away tables and a random key; the real `ledger_entries` table is only created by `init`.
+
+## One run in the ledger (T-081, C4.2)
+`python tools/demo_checkpoint_a.py --out <new folder> --mock --ledger` (needs `init` once; `--ledger` is opt-in so the demo still runs without a database). The console prints the run id. Every event carries `run_id`; payloads hold **hashes and counts, never document text**:
+| Event | Holds |
+|---|---|
+| RUN_START | code commit, input CSV sha256, mock/real, model |
+| FACTS_LOADED | fact count, hash of the sorted (fact id, value) pairs |
+| GRAPH_WRITTEN | nodes (facts in the snapshot), edges (slot-to-fact links of the writer units), snapshot sha256 |
+| WRITER_CALL (one per draft) | model (`mock` for mock runs), sha256 of the frozen prompt file `m23_prompt4.py`, sha256 of the draft, attempt n, unit, passed |
+| VALIDATOR | gates a-i each pass/fail (fail = fired on the last draft of a unit), rejections per gate, counts |
+| RENDER | html and docx path + sha256 |
+| CROSSCHECK | PASS/FAIL, numbers checked/matched, traced n of total |
+| HUMAN_ACTION | actor = the person, action, file sha256, result. Written by `--check-docx FILE --kit KIT --ledger --ledger-run ID --actor NAME`; anchored at once |
+| RUN_END | status COMPLETED or FAILED, then an automatic anchor |
+
+A run that stops midway still writes RUN_END status FAILED (try/finally) and is anchored.
+
+`python -m ectd_engine.ledger verify --run <id>` = full chain verify, plus: events present and in this order (RUN_START, FACTS_LOADED, GRAPH_WRITTEN, WRITER_CALL..., VALIDATOR, RENDER, CROSSCHECK, RUN_END; HUMAN_ACTION anywhere), exactly one RUN_END with status COMPLETED, an anchor at or after RUN_END, every WRITER_CALL prompt hash equal to the frozen prompt file on disk now, and the html and docx on disk equal to the RENDER hashes. Exit 0 only if all hold.
+
+| Planted case (tests/test_ledger_run.py) | Reason |
+|---|---|
+| (a) run without a CROSSCHECK row (a row deleted behind the back gives `SEQ_GAP_OR_ORDER` from the chain check) | `RUN_EVENT_MISSING` |
+| (b) RUN_END and its anchor removed | `RUN_NOT_ENDED` (anchor kept: `ANCHOR_ROW_MISSING`; RUN_END kept, anchor file removed: `RUN_NOT_ANCHORED`) |
+| (c) WRITER_CALL prompt hash differs from the frozen file | `PROMPT_HASH_MISMATCH` |
+| (d) docx edited after the run | `RENDER_MISMATCH` |
+| (e) run stopped midway | `RUN_INCOMPLETE` (status FAILED) |
+| (f) a second RUN_END injected | `RUN_END_DUPLICATE` |
+
+Limits: events are written as the run goes, but the WRITER_CALL / VALIDATOR / GRAPH_WRITTEN rows are written right after the writer loop ends, not draft by draft. If the frozen prompt file is ever changed on purpose, old runs will fail `PROMPT_HASH_MISMATCH` (that is the point of "frozen"). Moving a run folder breaks the RENDER paths. No e-signature or meaning fields (C4.4), no Langfuse (C4.3).

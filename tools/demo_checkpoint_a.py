@@ -237,7 +237,7 @@ def plant_digit_draft(good_draft):
     return good_draft + " The shelf life is 36 months."
 
 
-def check_docx(docx, kit):
+def check_docx(docx, kit, human=None):
     """Check ONE edited Word file: run the cross-check on it against the facts and the saved 3.2 files of a classmate kit (kit/trusted).
     Prints every number it rejects. Returns 0 if no number is rejected, 1 if any is, 2 if the files are missing."""
     import tempfile
@@ -273,6 +273,19 @@ def check_docx(docx, kit):
             print("  problem: " + p)
     print("  RESULT: %s" % ("every number matches its fact" if not bad else "REJECTED (%d numbers)" % len(bad)))
     print("  (this checks numbers, units and their places only; use classmate_kit.py score to check sentences and the CSV)")
+    if human:                                                                      # a person did this step: sign it into the ledger under their name
+        from ectd_engine.ledger import run as ledger_run
+        run_id, actor, kw = human
+        try:
+            led = ledger_run.RunLedger.open(run_id=run_id, actor=actor, **kw)
+        except Exception as e:  # noqa: BLE001 - say it plainly; the check itself already ran
+            print(f"ledger not available, the check was NOT recorded: {e}", file=sys.stderr)
+            return 2
+        try:
+            led.human_action(actor, "check-docx", docx, "%d of %d numbers rejected" % (len(bad), len(word)))
+            print(f"  LEDGER: HUMAN_ACTION by {actor} recorded for run {run_id}")
+        finally:
+            led.close()
     return 1 if bad else 0
 
 
@@ -288,9 +301,21 @@ def main(argv=None, plant_number=plant_wrong_number, plant_draft=plant_digit_dra
     ap.add_argument("--csv", help="read this stability CSV instead of data/stability/finerenone_stability.csv (same columns)")
     ap.add_argument("--model", default="gemma4:e4b")
     ap.add_argument("--base-url", default="http://localhost:11434")
+    ap.add_argument("--ledger", action="store_true", help="write every step of this run into the ledger (needs the database; run 'python -m ectd_engine.ledger init' once)")
+    ap.add_argument("--ledger-run", help="with --check-docx --ledger: the run id this check belongs to")
+    ap.add_argument("--actor", help="with --check-docx --ledger: the name of the person doing the check")
+    ap.add_argument("--ledger-table", default=None, help="ledger table (default ledger_entries; tests use a throw-away one)")
+    ap.add_argument("--ledger-anchors", default=None, help="anchor folder (default ledger_anchors/)")
+    ap.add_argument("--ledger-key-file", default=None, help="ledger key file (default: see docs/LEDGER.md)")
     args = ap.parse_args(argv)
+    led, led_kw = None, {k: v for k, v in (("table", args.ledger_table), ("anchors_dir", args.ledger_anchors), ("key_file", args.ledger_key_file)) if v}
     if args.check_docx:
-        return check_docx(args.check_docx, args.kit or "")
+        human = None
+        if args.ledger:
+            if not (args.ledger_run and args.actor):
+                ap.error("--ledger with --check-docx needs --ledger-run RUN_ID and --actor NAME")
+            human = (args.ledger_run, args.actor, led_kw)
+        return check_docx(args.check_docx, args.kit or "", human)
     if not args.out:
         ap.error("--out is required for a demo run")
     global CSV_PATH
@@ -303,11 +328,25 @@ def main(argv=None, plant_number=plant_wrong_number, plant_draft=plant_digit_dra
     if args.log and Path(args.log).exists():
         print(f"{args.log} already exists; use a new file", file=sys.stderr)
         return 2
+    if args.ledger:
+        from ectd_engine.ledger import run as ledger_run
+        try:
+            led = ledger_run.RunLedger.open(**led_kw)
+        except Exception as e:  # database down, key missing: say so before any folder is made
+            print(f"ledger not available: {e}", file=sys.stderr)
+            return 2
     out.mkdir(parents=True)
     say, results = Say(args.log), {}
+    rc = None
     try:
-        return _run(args, out, say, results, plant_number, plant_draft)
+        rc = _run(args, out, say, results, plant_number, plant_draft, led)
+        return rc
     finally:
+        if led:
+            try:
+                led.end("COMPLETED" if rc == 0 else "FAILED")      # always: a run that stops midway still ends (FAILED) and is anchored
+            finally:
+                led.close()
         say.close()
         CSV_PATH = SF.DEFAULT_CSV                                   # a --csv choice is for this run only
 
@@ -365,12 +404,18 @@ def _facts_and_stats(args, say, results):
     return task, rows, lines, links
 
 
-def _run(args, out, say, results, plant_number, plant_draft):
+def _run(args, out, say, results, plant_number, plant_draft, led=None):
     say("CHECKPOINT A DEMO - %s -> facts -> stats -> draft -> gates -> HTML + Word -> two planted errors" % ("SYNTHETIC task (invented numbers)" if args.synthetic else "stability CSV"))
     say("Model: %s | Output folder: %s" % ("SCRIPTED MOCK (no Gemma)" if args.mock else args.model, out))
     if args.synthetic:
         say("*** SYNTHETIC MODE: the numbers are invented test data, not the CSV. The default mode (no --synthetic) uses the CSV. ***")
+    model_name = "mock" if args.mock else args.model
+    if led:
+        say("LEDGER ON: run id %s (check it later with: python -m ectd_engine.ledger verify --run %s)" % (led.run_id, led.run_id))
+        led.run_start(None if args.synthetic else CSV_PATH, "mock" if args.mock else "real", model_name)
     task, rows, lines, links = _facts_and_stats(args, say, results)
+    if led:
+        led.facts_loaded(rows)
 
     # (3) Gemma drafts with slots only
     units = T4.units_of4(task, rows)
@@ -393,6 +438,11 @@ def _run(args, out, say, results, plant_number, plant_draft):
         L.build_sections = plain_build
     attempts = [json.loads(x) for x in (work / "attempts.jsonl").read_text(encoding="utf-8").splitlines()] if (work / "attempts.jsonl").exists() else []
     drafts = [a for a in attempts if "unit_id" in a and a.get("passed")]
+    if led:                                                  # written right after the writer loop, so a run that fails later still has these
+        asked = [a for a in attempts if "unit_id" in a]
+        led.graph_written(work / "graph_snapshot.json", len(rows), sum(len(u["slots"]) for u in units))
+        led.writer_calls(asked, model_name)
+        led.validator(asked, res["accepted"])
     say("\n[3/7] DRAFT: the model writes sentences with [[slots]] only; here is the raw draft of one section (unit %s)" % (drafts[0]["unit_id"] if drafts else "none"))
     first = drafts[0]["text"].strip() if drafts else ""
     for line in first.splitlines():
@@ -413,6 +463,8 @@ def _run(args, out, say, results, plant_number, plant_draft):
         say("          Cross-check docx: %(checked)d numbers checked, %(matched)d MATCH, %(failed)d failed" % c["docx"])
         say("  HTML : %s" % (render / "M23.html"))
         say("  Word : %s" % (render / "M23.docx"))
+        if led:
+            led.render(render / "M23.html", render / "M23.docx")
     else:
         say("  RESULT: REJECTED - %s" % res["reason"])
         say("\nDEMO FAILED at step 4")
@@ -432,6 +484,11 @@ def _run(args, out, say, results, plant_number, plant_draft):
         trace = {"numbers": total, "traced": traced, "untraced": len(bad), "crosscheck_total": total_checked, "html": fmt["html"], "docx": fmt["docx"]}
         results[4] = results[4] and not bad and traced == total_checked and total > 0
         say("  SOURCE TRACE %s" % ("OK: all %d of %d numbers trace to the CSV" % (traced, total_checked) if results[4] else "FAILED"))
+    if led:
+        counts = {"html_checked": c["html"]["checked"], "html_matched": c["html"]["matched"], "docx_checked": c["docx"]["checked"], "docx_matched": c["docx"]["matched"]}
+        if trace:
+            counts.update(traced=trace["traced"], traced_total=trace["numbers"])
+        led.crosscheck(results[4], counts)
 
     # (5) planted wrong number
     say("\n[5/7] PLANT 1: change one number in a COPY of the rendered document")
@@ -475,7 +532,8 @@ def _run(args, out, say, results, plant_number, plant_draft):
 
     ok = all(results[i] for i in (1, 2, 3, 4)) and results[5] and results[6]
     summary = {"run_fingerprint": fingerprint, "steps_ok": {str(k): v for k, v in sorted(results.items())}, "plant_number_rejected": results[5],
-               "plant_digit_rejected": results[6], "mock": args.mock, "synthetic": args.synthetic, "source_trace": trace, "hashes": hashes}
+               "plant_digit_rejected": results[6], "mock": args.mock, "synthetic": args.synthetic, "source_trace": trace, "hashes": hashes,
+               "ledger_run_id": led.run_id if led else None}
     (out / "demo_result.json").write_text(json.dumps(summary, indent=1), encoding="utf-8")
     say("\nSTEPS 1-4 %s | PLANT 1 %s | PLANT 2 %s" % ("PASS" if all(results[i] for i in (1, 2, 3, 4)) else "FAIL", "rejected" if results[5] else "ACCEPTED (BAD)",
                                                        "rejected" if results[6] else "ACCEPTED (BAD)"))

@@ -18,7 +18,8 @@ def build_parser():
     a.add_argument("--type", required=True, dest="event_type")
     a.add_argument("--payload", default="{}", help="JSON object; no floats")
     sub.add_parser("anchor", help="pin the newest row in a write-once file (verifies first)")
-    sub.add_parser("verify", help="check hashes, signatures, order and anchors")
+    v = sub.add_parser("verify", help="check hashes, signatures, order and anchors")
+    v.add_argument("--run", default=None, help="also check that this run is complete, in order, anchored, and its files unchanged")
     return p
 
 
@@ -42,7 +43,12 @@ def main(argv=None):
         elif args.cmd == "anchor":
             print(f"anchor written: {core.anchor(conn, args.table, args.key_file, args.anchors).name}")
         else:
-            res = core.verify(conn, core.load_key(args.key_file), args.table, args.anchors)
+            key = core.load_key(args.key_file)
+            if args.run:
+                from ectd_engine.ledger import run as ledger_run
+                res = ledger_run.verify_run(conn, key, args.run, args.table, args.anchors)
+            else:
+                res = core.verify(conn, key, args.table, args.anchors)
             if res.ok:
                 print(f"OK: {res.rows} rows, {res.anchors} anchors, {res.message}")
                 return 0
