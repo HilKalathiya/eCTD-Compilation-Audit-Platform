@@ -625,5 +625,80 @@ class Worktrees(unittest.TestCase):
             self.assertIn(G._norm(common.resolve().parent).lower().rstrip("/"), roots)
 
 
+# T-086 step 6: pytest/unittest arguments go through an allowlist (three forms: pytest, python -m pytest, python -m unittest)
+TEST_ARGS_BLOCKED = [
+    "pytest --junitxml=evidence/x.xml tests/test_a.py",
+    "pytest --junitxml evidence/x.xml",
+    "python -m pytest --basetemp=STATE_DIR tests/test_a.py",
+    "python -m pytest --basetemp STATE_DIR",
+    "pytest -o cache_dir=x tests/test_a.py",
+    "pytest -o junit_family=xunit1",
+    "pytest --rootdir=. tests/test_a.py",
+    "pytest --rootdir /tmp tests",
+    "pytest -p evil_plugin tests/test_a.py",
+    "pytest -pevil tests/test_a.py",
+    "python -m pytest -p no:cacheprovider -p other tests",
+    "pytest --unknown-flag tests/test_a.py",
+    "pytest --tb=short tests/test_a.py",
+    "pytest --log-file=x.log tests/test_a.py",
+    "pytest --co -q",
+    "pytest ../outside/test_a.py",
+    "pytest tests/../tools/x.py",
+    "pytest tools/test_a.py",
+    "pytest /etc/passwd",
+    "pytest E:/E/Project/tests/test_a.py",
+    "pytest conftest.py",
+    "pytest --timeout abc tests",
+    "pytest -k",
+    "pytest -c other.ini tests",
+    "python -m pytest --pyargs os",
+    "python -m unittest discover tests -t .",
+    "python -m unittest discover -s ../x",
+    "python -m unittest discover -s /tmp",
+    "python -m unittest discover tools",
+    "python -m unittest os",
+    "python -m unittest tools.x",
+    "python -m unittest --locals tests.test_a",
+    "python -m unittest -c tests.test_a",
+    "python -m unittest tests/../x.py",
+]
+TEST_ARGS_ALLOWED = [
+    "pytest", "pytest -q", "pytest -v tests", "pytest -x -s tests/test_a.py", "pytest -xq tests/test_a.py", "pytest -vv",
+    "pytest -k 'planted and not slow' tests/test_a.py", "pytest -p no:cacheprovider -q", "pytest -pno:cacheprovider",
+    "pytest --timeout 600 tests/test_a.py", "pytest --timeout=60 -q", "pytest tests/test_tracing*.py tests/test_bash_guard.py -q",
+    "pytest tests/test_a.py::Case::test_one -q", "pytest tests\\test_a.py", "pytest tests/",
+    "python -m pytest tests/test_tracing*.py tests/test_bash_guard.py -q", "python -m pytest -q -x -p no:cacheprovider tests",
+    "python -m unittest discover tests", "python -m unittest discover -s tests -p 'test_*.py' -v", "python -m unittest tests.test_a",
+    "python -m unittest tests.test_a.Case.test_one -v", "python -m unittest -k planted tests.test_a", "python -m unittest -v -f -b tests.test_a tests.test_b",
+    "python -m unittest tests/test_a.py", "python -m unittest",
+]
+
+
+class TestArgumentAllowlist(unittest.TestCase):
+    def test_enough_cases(self):
+        self.assertGreaterEqual(len(TEST_ARGS_BLOCKED), 30)
+        self.assertGreaterEqual(len(TEST_ARGS_ALLOWED), 20)
+
+    def test_planted_unsafe_test_arguments_are_refused(self):
+        for cmd in TEST_ARGS_BLOCKED:
+            with self.subTest(cmd=cmd):
+                self.assertTrue(run_check(cmd), f"NOT blocked: {cmd!r}")
+
+    def test_normal_test_runs_still_pass(self):
+        for cmd in TEST_ARGS_ALLOWED:
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(run_check(cmd), f"falsely blocked: {cmd!r} -> {run_check(cmd)}")
+
+    def test_reasons_are_plain(self):
+        self.assertIn("allowed list", run_check("pytest --junitxml=x.xml"))
+        self.assertIn("no:cacheprovider", run_check("pytest -p other"))
+        self.assertIn("inside tests/", run_check("pytest ../x.py"))
+        self.assertIn("allowed list", run_check("python -m unittest --locals"))
+
+    def test_the_same_rules_apply_through_the_powershell_tool(self):
+        self.assertTrue(G.check_command("pytest --junitxml=x.xml", ROOT, ps=True))
+        self.assertIsNone(G.check_command("python -m pytest tests/test_a.py -q", ROOT, ps=True))
+
+
 if __name__ == "__main__":
     unittest.main()

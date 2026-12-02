@@ -1,5 +1,6 @@
 """Writes one run of the Checkpoint A chain into the ledger (hashes and counts only) and checks later that the run is complete and untouched."""
 import hashlib
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -21,6 +22,9 @@ RUN_ORDER = "RUN_ORDER"
 RUN_NOT_ANCHORED = "RUN_NOT_ANCHORED"
 PROMPT_HASH_MISMATCH = "PROMPT_HASH_MISMATCH"
 RENDER_MISMATCH = "RENDER_MISMATCH"
+TRACE_MISSING = "TRACE_MISSING"                 # the run says it was traced but the TRACE row or trace.jsonl is gone
+TRACE_MISMATCH = "TRACE_MISMATCH"               # trace.jsonl no longer has the hash written at run time
+TRACE_COUNT_MISMATCH = "TRACE_COUNT_MISMATCH"   # hash fits but the span count (or writer-call span count) does not
 
 
 def sha_file(path):
@@ -57,14 +61,19 @@ def rel_path(path, base=None):
 class RunLedger:
     """Signs one run into the ledger. Every event carries run_id. Payloads hold hashes and counts, never document text."""
 
-    def __init__(self, conn, key, run_id=None, table=core.DEFAULT_TABLE, anchors_dir=None, actor="demo-script", base=None):
+    def __init__(self, conn, key, run_id=None, table=core.DEFAULT_TABLE, anchors_dir=None, actor="demo-script", base=None, trace_dir=None, lf="auto"):
         self.conn, self.key, self.table, self.anchors_dir, self.actor = conn, key, table, anchors_dir, actor
         self.base = base                                    # paths in RENDER are stored relative to this (None = repo root)
         self.run_id = run_id or "run-" + os.urandom(6).hex()
         self.ended = False
+        self.tracer = None                                  # set when trace_dir is given: spans go to <trace_dir>/trace.jsonl (and Langfuse)
+        self.trace_note = ""
+        if trace_dir:
+            from ectd_engine.tracing.tracer import RunTracer
+            self.tracer = RunTracer(self.run_id, trace_dir, lf)
 
     @classmethod
-    def open(cls, run_id=None, key_file=None, table=core.DEFAULT_TABLE, anchors_dir=None, actor="demo-script", base=None):
+    def open(cls, run_id=None, key_file=None, table=core.DEFAULT_TABLE, anchors_dir=None, actor="demo-script", base=None, trace_dir=None, lf="auto"):
         """Connect to the database and load the key. Raises if either is missing."""
         from ectd_engine.db import postgres
         conn = postgres.connect()
@@ -73,7 +82,7 @@ class RunLedger:
         except Exception:
             conn.close()
             raise
-        return cls(conn, key, run_id, table, anchors_dir, actor, base)
+        return cls(conn, key, run_id, table, anchors_dir, actor, base, trace_dir, lf)
 
     def close(self):
         self.conn.close()
@@ -101,7 +110,13 @@ class RunLedger:
                 digest = sha_file(csv_path)
             except OSError:
                 digest = MISSING
-        self.event("RUN_START", {"code_commit": code_commit(), "input_csv_sha256": digest, "mode": mode, "model": model})
+        body = {"code_commit": code_commit(), "input_csv_sha256": digest, "mode": mode, "model": model}
+        if digest == MISSING:
+            self.tracer = None                              # no input = no model call to trace; the run ends FAILED with RUN_START, RUN_END only
+        if self.tracer:
+            body["trace"] = "yes"                           # verify --run then requires a TRACE row that matches trace.jsonl
+            self.tracer.describe(mode, model)
+        self.event("RUN_START", body)
 
     def facts_loaded(self, rows):
         """Fact count + one hash over the sorted (fact id, value) pairs."""
@@ -116,8 +131,11 @@ class RunLedger:
         """One WRITER_CALL per asked draft: model, frozen prompt hash, draft hash, attempt number."""
         prompt = sha_file(PROMPT_FILE)
         for a in attempts:
-            self.event("WRITER_CALL", {"model": "mock" if model == "mock" else model, "prompt_sha256": prompt, "messages_sha256": sha_text(repr(a.get("messages", ""))),
-                                       "draft_sha256": sha_text(a.get("text") or ""), "attempt": a.get("draft", 0), "unit_id": a["unit_id"], "passed": bool(a.get("passed"))})
+            body = {"model": "mock" if model == "mock" else model, "prompt_sha256": prompt, "messages_sha256": sha_text(repr(a.get("messages", ""))),
+                    "draft_sha256": sha_text(a.get("text") or ""), "attempt": a.get("draft", 0), "unit_id": a["unit_id"], "passed": bool(a.get("passed"))}
+            self.event("WRITER_CALL", body)
+            if self.tracer:
+                self.tracer.writer_call(body, a)
 
     def validator(self, attempts, accepted):
         """Gate names with pass/fail. A gate is 'fail' if it fired on the LAST draft of any unit; rejections_by_gate counts every draft it stopped."""
@@ -150,8 +168,33 @@ class RunLedger:
         if self.ended:
             return
         self.ended = True
+        if self.tracer:                                     # the trace is saved and hashed BEFORE RUN_END, so RUN_END's anchor pins it too
+            try:
+                info = self.tracer.finish(status)
+                self.trace_note = self.tracer.note
+                self.event("TRACE", {"trace_path": rel_path(self.tracer.path, self.base), **info})
+            except Exception as e:                          # RUN_END must still be written; verify --run then says TRACE_MISSING
+                self.trace_note = f"trace NOT recorded: {type(e).__name__}: {e}"
         self.event("RUN_END", {"status": status})
         self.anchor()
+
+
+def check_trace(base, trace_event, writer_events):
+    """Recompute the saved trace: file there, hash equal, span count equal, one writer_call span per WRITER_CALL row. None = fine, else (reason, message)."""
+    body = trace_event[2]
+    path = Path(base) / body["trace_path"]
+    if not path.is_file():
+        return TRACE_MISSING, f"trace file is missing: {path}"
+    data = path.read_bytes()
+    lines = data.splitlines()
+    if hashlib.sha256(data).hexdigest() != body["trace_sha256"]:
+        return TRACE_MISMATCH, f"trace file no longer matches the hash written at run time (file has {len(lines)} spans, the ledger says {body['span_count']}): {path}"
+    if len(lines) != body["span_count"]:
+        return TRACE_COUNT_MISMATCH, f"trace file has {len(lines)} spans but the ledger says {body['span_count']}"
+    writer_spans = sum(1 for ln in lines if json.loads(ln).get("name") == "writer_call")
+    if writer_spans != writer_events:
+        return TRACE_COUNT_MISMATCH, f"trace file has {writer_spans} writer_call spans but the ledger has {writer_events} WRITER_CALL rows"
+    return None
 
 
 def verify_run(conn, key, run_id, table=core.DEFAULT_TABLE, anchors_dir=None, prompt_file=None, base=None):
@@ -188,8 +231,16 @@ def verify_run(conn, key, run_id, table=core.DEFAULT_TABLE, anchors_dir=None, pr
     for _, kind, _ in events:
         if kind != "HUMAN_ACTION" and (not order or order[-1] != kind or kind != "WRITER_CALL"):
             order.append(kind)
+    traces = [e for e in events if e[1] == "TRACE"]
+    if len(traces) > 1 or (traces and order[-2:-1] != ["TRACE"]):    # at most one TRACE, right before RUN_END
+        return bad(None, RUN_ORDER, f"run {run_id}: TRACE must appear once, right before RUN_END: {' > '.join(order)}")
+    if traces:
+        order.remove("TRACE")
     if tuple(order) != REQUIRED:
         return bad(None, RUN_ORDER, f"run {run_id} events are not in the required order: {' > '.join(order)}")
+    traced = next(e for e in events if e[1] == "RUN_START")[2].get("trace") == "yes"
+    if traced and not traces:
+        return bad(ends[0][0], TRACE_MISSING, f"run {run_id} was started with tracing but has no TRACE row")
     if not any(a[0] >= ends[0][0] for a in core.read_anchors(anchors_dir)):
         return bad(ends[0][0], RUN_NOT_ANCHORED, f"run {run_id}: no anchor pins RUN_END (seq {ends[0][0]}) or a later row")
     frozen = sha_file(prompt_file or PROMPT_FILE)
@@ -203,4 +254,8 @@ def verify_run(conn, key, run_id, table=core.DEFAULT_TABLE, anchors_dir=None, pr
             return bad(render[0], RENDER_MISMATCH, f"RENDER {kind} file is missing: {path}")
         if sha_file(path) != render[2][f"{kind}_sha256"]:
             return bad(render[0], RENDER_MISMATCH, f"RENDER {kind} file on disk no longer matches the hash written at run time: {path}")
+    if traces:
+        problem = check_trace(base, traces[0], sum(1 for e in events if e[1] == "WRITER_CALL"))
+        if problem:
+            return bad(traces[0][0], problem[0], problem[1])
     return core.Result(True, None, "", f"run {run_id} is complete: {len(events)} events, anchored, files unchanged", n, len(core.read_anchors(anchors_dir)))

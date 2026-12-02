@@ -595,6 +595,80 @@ def git_reason(args):
     return None
 
 
+TEST_PATH = re.compile(r"^tests(/[\w.*?\-\[\]]+)*/?(::[\w.*?\-\[\]:]+)?$")      # a file or folder inside tests/ (optionally ::node); no .., no absolute path
+TEST_DOTTED = re.compile(r"^tests(\.\w+)+$")                                    # unittest name: tests.test_x.Class.test
+TEST_PATTERN = re.compile(r"^[\w*?.\-]+$")                                      # unittest discover -p test_*.py
+
+
+def _test_path(a):
+    p = a.replace("\\", "/")
+    return bool(TEST_PATH.match(p)) and not any(seg in (".", "..") for seg in p.split("::")[0].split("/"))
+
+
+def pytest_reason(args):
+    """pytest runs conftest/plugins/other files from its options, so only these arguments are allowed:
+    -q -v -x -s (also joined, e.g. -xq), -k EXPR, -p no:cacheprovider, --timeout N, and test files/folders inside tests/."""
+    k = 0
+    while k < len(args):
+        a = args[k]
+        if re.fullmatch(r"-[qvxs]+", a):
+            k += 1
+        elif a == "-k":
+            if k + 1 >= len(args) or args[k + 1].startswith("-"):
+                return "pytest -k needs an expression"
+            k += 2
+        elif a == "-p":
+            if args[k + 1:k + 2] != ["no:cacheprovider"]:
+                return "pytest -p may only be 'no:cacheprovider' (other values load code)"
+            k += 2
+        elif a == "-pno:cacheprovider":
+            k += 1
+        elif a == "--timeout":
+            if not (k + 1 < len(args) and args[k + 1].isdigit()):
+                return "pytest --timeout needs a whole number"
+            k += 2
+        elif re.fullmatch(r"--timeout=\d+", a):
+            k += 1
+        elif a.startswith("-"):
+            return f"pytest option {a} is not on the allowed list (allowed: -q -v -x -s -k EXPR -p no:cacheprovider --timeout N)"
+        elif _test_path(a):
+            k += 1
+        else:
+            return f"pytest argument {a} is not a test file or folder inside tests/"
+    return None
+
+
+def unittest_reason(args):
+    """python -m unittest: -v -q -f -b, -k EXPR, tests.x.y names, tests/ paths, and `discover` on tests/ (-s tests, -p PATTERN)."""
+    k, discover = 0, False
+    while k < len(args):
+        a = args[k]
+        if a in ("-v", "-q", "-f", "-b", "--verbose", "--quiet", "--failfast", "--buffer"):
+            k += 1
+        elif a == "-k":
+            if k + 1 >= len(args) or args[k + 1].startswith("-"):
+                return "unittest -k needs a pattern"
+            k += 2
+        elif a == "discover" and k == next((i for i, x in enumerate(args) if not x.startswith("-")), -1):
+            discover = True
+            k += 1
+        elif discover and a in ("-s", "--start-directory"):
+            if not (k + 1 < len(args) and _test_path(args[k + 1])):
+                return "unittest discover -s must be a folder inside tests/"
+            k += 2
+        elif discover and a in ("-p", "--pattern"):
+            if not (k + 1 < len(args) and TEST_PATTERN.match(args[k + 1])):
+                return "unittest discover -p needs a plain file pattern"
+            k += 2
+        elif a.startswith("-"):
+            return f"unittest option {a} is not on the allowed list (allowed: -v -q -f -b -k EXPR; discover -s tests -p PATTERN)"
+        elif TEST_DOTTED.match(a) or _test_path(a):
+            k += 1
+        else:
+            return f"unittest argument {a} is not a tests.* name or a path inside tests/"
+    return None
+
+
 def python_reason(args, ctx, bodies, depth, ps):
     if args and args[0] in ("--version", "-V"):
         return None
@@ -621,6 +695,10 @@ def python_reason(args, ctx, bodies, depth, ps):
                         return f"python -m {mod} is not on the allowed list"
                     if top == "pip" and not (rest and rest[0] in ("list", "show")):
                         return "python -m pip: only list and show are allowed"
+                    if mod == "pytest":
+                        return pytest_reason(rest)
+                    if mod == "unittest":
+                        return unittest_reason(rest)
                     return None
                 if ch in "WX":                             # takes a value: glued (-Wignore) or the next word
                     step = 1 if a[j + 1:] else 2
@@ -718,7 +796,7 @@ def check_program(name, args, ctx, bodies, depth, ps):
     if re.fullmatch(r"python[\d.]*|py|pythonw", name):
         return python_reason(args, ctx, bodies, depth, ps)
     if name == "pytest":
-        return None
+        return pytest_reason(args)
     if name == "export":
         bad = next((a for a in args if a.split("=")[0] not in SAFE_ENV or "=" not in a), None)
         return f"export {bad}" if bad else None

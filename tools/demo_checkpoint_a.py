@@ -332,7 +332,7 @@ def main(argv=None, plant_number=plant_wrong_number, plant_draft=plant_digit_dra
         from ectd_engine.ledger import run as ledger_run
         try:
             # paths in the ledger are relative to the repo root; for a run folder outside the repo, to the folder that holds --out
-            led = ledger_run.RunLedger.open(base=None if ROOT in out.resolve().parents else out.resolve().parent, **led_kw)
+            led = ledger_run.RunLedger.open(base=None if ROOT in out.resolve().parents else out.resolve().parent, trace_dir=out.resolve(), **led_kw)
         except Exception as e:  # database down, key missing: say so before any folder is made
             print(f"ledger not available: {e}", file=sys.stderr)
             return 2
@@ -352,6 +352,8 @@ def main(argv=None, plant_number=plant_wrong_number, plant_draft=plant_digit_dra
                 led.end("COMPLETED" if rc == 0 else "FAILED")      # always: a run that stops midway still ends (FAILED) and is anchored
             finally:
                 led.close()
+                if led.trace_note:                                  # never silent: say whether Langfuse got the trace
+                    say("TRACE: saved %s; %s" % ((out / "trace.jsonl").name, led.trace_note))
         say.close()
         CSV_PATH = SF.DEFAULT_CSV                                   # a --csv choice is for this run only
         if rc != 0:                                                 # failed run: remove the folders it created if they are still EMPTY (rmdir never deletes files)

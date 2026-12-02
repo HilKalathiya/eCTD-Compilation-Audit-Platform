@@ -1,5 +1,12 @@
 ﻿# STATE (newest first; Claude Code keeps this <= 40 lines; Hil re-uploads it to the Claude Project after each milestone)
 
+## 2026-12-02 — T-086 (C4.3: OpenTelemetry traces -> Langfuse, trace hash in the ledger) — done
+- **Traces:** `--ledger` runs write `<out>/trace.jsonl` (root span + one `writer_call` span per draft, GenAI names, hashes only, no text) and send a copy to self-hosted Langfuse 3.225.5 (`docker compose --profile trace up -d`, web on 127.0.0.1:3000). A `TRACE` ledger event (sha256, span count, trace id) sits before RUN_END; `verify --run` gives `TRACE_MISSING` / `TRACE_MISMATCH` / `TRACE_COUNT_MISMATCH`. Langfuse down = run works, console says "langfuse: not reachable". Old runs still verify. Docs: `docs/TRACING.md`.
+- **Proof:** `evidence/T-086/mock1` (run `run-8a740e01f8ce`): verify exit 0; Langfuse trace id `f6fbe79d68ac95f71d7cdf1a402b536b`, 12/12 span ids match; edited copy -> `TRACE_MISMATCH`. Memory (Available MBytes): 5461 before, 699 right after, 1101 later (plan ~4 GB).
+- **Guard:** pytest / `python -m pytest|unittest` arguments now go through an allowlist (`--junitxml`, `--basetemp`, `-o`, `--rootdir`, other `-p`, paths outside tests/ refused).
+- **Decisions:** `.env` was filled by Hil (outside card paths); a run with a missing CSV writes no trace (keeps the T-082 test); MinIO = `cgr.dev/chainguard/minio:latest` (Docker Hub image is gone); new deps `opentelemetry-api/sdk/exporter-otlp-proto-http` 1.44.0; `learn/GLOSSARY.md` not updated (outside card paths).
+- **Full suite:** 1215 tests OK (461 s); flags: requirements.txt (declared) + the logged demo run's own files under `evidence/T-086/mock1`.
+
 ## 2026-12-02 — T-085 (tooling: close the python -c / -m holes) — done
 - **Guard:** python runs only as `python <file.py>` or `python -m` pytest/unittest/pip(list,show)/ectd_engine/writer_test/tools; `-c` and stdin always refused (AST checker removed). PowerShell allows exactly `(Get-Counter '<counter>').CounterSamples.CookedValue`. Live check in a NEW session still to do.
 - **Full suite:** 1189 tests OK (444 s), FLAGS none. One replay line relabelled OK -> NO (python -c).
