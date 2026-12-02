@@ -1,0 +1,5 @@
+# Files whose SHA-256 is written into the ledger must come back from git byte for byte (no line-end conversion on checkout).
+*.jsonl -text
+evidence/** -text
+ledger_anchors/** -text
+*.docx binary

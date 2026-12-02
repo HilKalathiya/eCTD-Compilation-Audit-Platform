@@ -37,6 +37,12 @@ The run still works and `trace.jsonl` is still written. The console says it plai
 ## Proof of the first real run
 Mock run `evidence/T-086/mock1`, run id `run-8a740e01f8ce`: `verify --run` exit 0; Langfuse API trace id `f6fbe79d68ac95f71d7cdf1a402b536b`, 12 observations, all 12 span ids equal the local file. A copy of the run folder with one span attribute edited: exit 1, `TRACE_MISMATCH`.
 
+## Memory rule (T-087)
+Measured on this PC (`\Memory\Available MBytes`): **5461 MB before `up -d`, 699 MB right after, 1101 MB a few minutes later**; plan on about 4 GB for the stack. So: **use the `trace` profile only for traced mock runs, and stop it (`docker compose --profile trace stop`) before any Gemma run.** Gemma and Langfuse together do not fit.
+
+## Hashed files must come back byte for byte (T-087)
+The ledger stores the sha256 of `trace.jsonl`, the docx and the html. On Windows git can change line endings on checkout (`core.autocrlf`), which would change those hashes. `.gitattributes` switches that off (`*.jsonl -text`, `evidence/** -text`, `ledger_anchors/** -text`, `*.docx binary`). Check: `git cat-file --filters HEAD:evidence/T-086/mock1/trace.jsonl` hashed with sha256 equals the TRACE sha256 in the ledger (`3f991c5e...bb28d` for run-8a740e01f8ce; checked in T-087).
+
 ## Limits
 - Spans are made right after the writer loop (like the WRITER_CALL rows), so their start times are reconstructed from each attempt's `seconds`, not measured live.
 - Langfuse is a viewer, not evidence: only `trace.jsonl` plus the ledger hash count. Editing data inside Langfuse is not detected (the local file is the record).

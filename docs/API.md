@@ -1,0 +1,56 @@
+# Local API (T-087, C4.4)
+
+**Read this first: local demo, not a validated Part 11 system. There is no identity provider and no session-timeout policy.** A password is re-typed for every signature, but nothing here has been through IQ/OQ/PQ, and a signature written here is not a legal electronic signature.
+
+## In plain words
+One door for the review screen (C4.5+) to ask for data. It reads the ledger and the saved run files, and it records e-signatures. A signature says who signed, when (UTC), what it means (`author`, `review`, `approve`), and which exact file version (the docx sha256). If the docx changes after signing, the approval stops counting.
+
+## Start it
+```
+python -m ectd_engine.api adduser --user-id alice --name "Alice Example"   # asks for the password twice (hidden); never typed in the command
+python -m ectd_engine.api serve                                             # http://127.0.0.1:8087 , this computer only
+```
+It binds to `127.0.0.1` only; there is no option to change that. Users are made only by `adduser` (never by the API). Table `api_users`: user id, printed name, random salt, scrypt settings (n=16384, r=8, p=1), scrypt hash. No plain password anywhere. Needs Postgres and the ledger key as for `python -m ectd_engine.ledger`.
+
+## Endpoints
+| Call | Answer |
+|---|---|
+| `GET /runs` | every run id with started time, mode, model, status (`COMPLETED`, `FAILED`, `NOT_ENDED`) |
+| `GET /runs/{id}` | the run's ledger events + the `verify --run` result (`ok`, `reason`, `message`) |
+| `GET /sections/{run_id}` | units with `accepted` / `rejected` (last draft), drafts asked, gates fired; totals |
+| `GET /facts/{fact_id}[?run_id=]` | one fact. With `run_id`: from that run's saved graph snapshot; without: from the stability CSV + specification store |
+| `GET /sources/{fact_id}[?run_id=]` | where the fact comes from: `csv_row` (file, row number, the CSV cells) or `pdf_page` (file, page) |
+| `GET /verdicts/{run_id}` | VALIDATOR and CROSSCHECK events, the verify result, and the cross-check number table |
+| `POST /sign` | `{run_id, record_sha256, meaning, user_id, password}` -> writes a `SIGNATURE` ledger event |
+| `GET /approval/{run_id}` | `approved` true/false, why, approvers, stale signatures, verify result |
+
+Every value is a string (or null), never a float; ledger counts that are ints stay ints.
+
+## POST /sign, in order
+1. `meaning` must be `author`, `review` or `approve` (else 400).
+2. The password is checked **every time** against the scrypt hash (else 401; same answer for an unknown user).
+3. The run must exist and have a RENDER (404 / 409).
+4. `record_sha256` must equal the docx sha256 in that run's RENDER (else 409: older or edited file).
+5. The ledger chain must verify (else 409). The row is written with actor = user id and payload `user_id, printed_name, meaning, record_sha256, signed_at_utc, run_id`, then anchored at once. **No password, no hash, no salt in the ledger or in any answer or log.** A 422 for a bad body lists only where and what, never the input.
+
+Signing is not blocked by the content rules (full rules come in C4.9).
+
+## GET /approval, the rule
+`approved` only if (1) `verify --run` passes for the run now (chain, anchors, files unchanged), and (2) at least one `approve` SIGNATURE names the **current** docx sha256. The same user signing `approve` twice is one approval (`approval_count` counts people). A signature for an older hash is `stale` and never counts.
+
+| Planted case (tests/test_api.py) | Result |
+|---|---|
+| (a) no signature | not approved, `NO_APPROVE_SIGNATURE` |
+| (b) wrong password | 401, nothing written |
+| (c) unknown meaning | 400, nothing written |
+| (d) record hash of an older / edited docx | 409, nothing written |
+| (e) docx edited after signing | approved flips to false, verify `RENDER_MISMATCH`; restored = true again |
+| (f) SIGNATURE row edited in the database | false, verify `HASH_MISMATCH` |
+| (g) same user `approve` twice | `approval_count` "1" |
+| (h) password in any answer, log, ledger row or user row | test fails (and the leak check is itself shown to fire) |
+
+## Limits, said plainly
+- Local demo. No identity provider, no session or lock-out policy, no password reset, no roles (anyone with a user may sign any meaning).
+- The read endpoints need no login (localhost only).
+- A signature binds to the docx hash only; html and other files are covered by `verify --run`, not by the signature.
+- Someone with the ledger key and database admin rights can rewrite the chain (see docs/LEDGER.md).

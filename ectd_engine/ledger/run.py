@@ -11,6 +11,7 @@ REPO_ROOT = core.REPO_ROOT
 PROMPT_FILE = REPO_ROOT / "ectd_engine" / "summary" / "m23_prompt4.py"      # the frozen writer prompt
 REQUIRED = ("RUN_START", "FACTS_LOADED", "GRAPH_WRITTEN", "WRITER_CALL", "VALIDATOR", "RENDER", "CROSSCHECK", "RUN_END")
 GATES = tuple("abcdefghi")
+SIGNATURE_MEANINGS = ("author", "review", "approve")      # T-087: what a signature means
 
 # Reason codes of `verify --run` (each planted case in tests/test_ledger_run.py has its own).
 RUN_NOT_FOUND = "RUN_NOT_FOUND"
@@ -163,6 +164,17 @@ class RunLedger:
         self.event("HUMAN_ACTION", {"action": action, "file_sha256": sha_file(file_path), "result": result}, actor=person)
         self.anchor()
 
+    def signature(self, user_id, printed_name, meaning, record_sha256, signed_at=None):
+        """A Part 11 style e-signature (T-087): who (user id + printed name), when (UTC), what it means, and the exact file version (record sha256).
+        Never holds a password or password hash. Written after RUN_END, then anchored at once, so the tail cannot be cut off silently."""
+        if meaning not in SIGNATURE_MEANINGS:
+            raise core.LedgerError(f"unknown signature meaning {meaning!r}; allowed: {', '.join(SIGNATURE_MEANINGS)}")
+        body = {"user_id": user_id, "printed_name": printed_name, "meaning": meaning, "record_sha256": record_sha256,
+                "signed_at_utc": signed_at or core._now()}
+        row = self.event("SIGNATURE", body, actor=user_id)
+        self.anchor()
+        return row
+
     def end(self, status):
         """RUN_END, then an automatic anchor, so a finished run cannot lose its tail silently. Once only."""
         if self.ended:
@@ -229,7 +241,7 @@ def verify_run(conn, key, run_id, table=core.DEFAULT_TABLE, anchors_dir=None, pr
             return bad(ends[0][0], RUN_EVENT_MISSING, f"run {run_id} has no {name} event")
     order = []
     for _, kind, _ in events:
-        if kind != "HUMAN_ACTION" and (not order or order[-1] != kind or kind != "WRITER_CALL"):
+        if kind not in ("HUMAN_ACTION", "SIGNATURE") and (not order or order[-1] != kind or kind != "WRITER_CALL"):
             order.append(kind)
     traces = [e for e in events if e[1] == "TRACE"]
     if len(traces) > 1 or (traces and order[-2:-1] != ["TRACE"]):    # at most one TRACE, right before RUN_END
