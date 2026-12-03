@@ -225,8 +225,8 @@ def write_run(out_dir, facts, docx=True, sections=None, title=TITLE):
     sections = build_sections(facts) if sections is None else sections
     doc, records, rejected = build_html(sections, title)
     out.mkdir(parents=True)
-    (out / "M23.html").write_text(doc, encoding="utf-8")
-    with open(out / "placements.jsonl", "w", encoding="utf-8") as fh:
+    (out / "M23.html").write_text(doc, encoding="utf-8", newline="\n")      # T-088: LF, so git returns the same bytes
+    with open(out / "placements.jsonl", "w", encoding="utf-8", newline="\n") as fh:
         for r in records:
             fh.write(json.dumps(r, ensure_ascii=False) + "\n")
     uncovered = H.uncovered_in_html(doc, ())
@@ -240,5 +240,5 @@ def write_run(out_dir, facts, docx=True, sections=None, title=TITLE):
              f"uncovered digits {report['uncovered']}", f"rejected sections {len(rejected)}"]
     lines += [f"  rejected: {t}: {why}" for t, why in report["rejected"]]
     lines += [f"  docx problem: {p}" for p in report["docx_problems"]]
-    (out / "report.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (out / "report.txt").write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
     return report

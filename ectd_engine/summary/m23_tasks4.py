@@ -258,7 +258,7 @@ def write_reference4(task, rows, folder):
     p5, p8 = T.write_reference(task, rows, folder)
     if R.study_blockers(rows, R.links_of(task)):
         f = p8 / "p83_public.md"
-        f.write_text(f.read_text(encoding="utf-8").replace("Stability was demonstrated for", "Data are available for"), encoding="utf-8")
+        f.write_text(f.read_text(encoding="utf-8").replace("Stability was demonstrated for", "Data are available for"), encoding="utf-8", newline="\n")
     return p5, p8
 
 

@@ -3,3 +3,5 @@
 evidence/** -text
 ledger_anchors/** -text
 *.docx binary
+*.csv -text
+data/** -text

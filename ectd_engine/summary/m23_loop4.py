@@ -219,8 +219,8 @@ def run_world(client, task, out_dir, graph, check_rows=None, ref=None, max_draft
     rows = graph.rows()
     links = R.links_of(task)
     check_rows = rows if check_rows is None else check_rows
-    (out / "graph_snapshot.json").write_text(json.dumps(rows, indent=1, ensure_ascii=False, sort_keys=True), encoding="utf-8")
-    (out / "graph_snapshot_check.json").write_text(json.dumps(check_rows, indent=1, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+    (out / "graph_snapshot.json").write_text(json.dumps(rows, indent=1, ensure_ascii=False, sort_keys=True), encoding="utf-8", newline="\n")   # T-088: LF, so git returns the same bytes
+    (out / "graph_snapshot_check.json").write_text(json.dumps(check_rows, indent=1, ensure_ascii=False, sort_keys=True), encoding="utf-8", newline="\n")
     result = {"task_id": task["task_id"], "set": task["set"], "synthetic": task["synthetic"], "graph": graph.namespace, "accepted": False,
               "reason": "", "render": "", "renders": 0, "drafts": {}, "review_route": bool(R.review_reasons(rows, links))}
     problems = T4.consistency_problems4(task, rows)
@@ -229,13 +229,13 @@ def run_world(client, task, out_dir, graph, check_rows=None, ref=None, max_draft
     elif rows != check_rows:
         result["reason"] = "the graph read for rendering and the graph read for the cross-check are not the same"
     if result["reason"]:
-        (out / "result.json").write_text(json.dumps(result, indent=1, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+        (out / "result.json").write_text(json.dumps(result, indent=1, ensure_ascii=False, sort_keys=True), encoding="utf-8", newline="\n")
         return result
     if ref is None:
         ref = T4.write_reference4(task, rows, out / "ref") if task["synthetic"] else (X.P5_PLACEMENTS, X.P8_SECTIONS)
     units = T4.units_of4(task, rows)
     states = {u["unit_id"]: {"drafts": 0, "feedback": [], "accepted": None, "rendered": None} for u in units}
-    with open(out / "attempts.jsonl", "w", encoding="utf-8") as fh:
+    with open(out / "attempts.jsonl", "w", encoding="utf-8", newline="\n") as fh:
         def log(rec):
             fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
             fh.flush()
@@ -272,5 +272,5 @@ def run_world(client, task, out_dir, graph, check_rows=None, ref=None, max_draft
                 st["accepted"] = None
                 _fill(client, u, st, task["task_id"], rows, links, log, build_messages, seed, temperature, max_drafts)
     result["drafts"] = {k: v["drafts"] for k, v in states.items()}
-    (out / "result.json").write_text(json.dumps(result, indent=1, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+    (out / "result.json").write_text(json.dumps(result, indent=1, ensure_ascii=False, sort_keys=True), encoding="utf-8", newline="\n")
     return result

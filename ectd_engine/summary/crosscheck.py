@@ -363,14 +363,14 @@ def write_outputs(result, out_dir):
         if (d / name).exists():
             raise FileExistsError(f"{d / name} already exists")
     with open(d / "crosscheck.csv", "w", newline="", encoding="utf-8-sig") as fh:
-        w = csv.DictWriter(fh, fieldnames=COLUMNS)
+        w = csv.DictWriter(fh, fieldnames=COLUMNS, lineterminator="\n")      # T-088: LF, not the csv module's CRLF
         w.writeheader()
         w.writerows(result["rows"])
     lines = ["# 2.3 vs 3.2 cross-check", "", "RESULT: " + ("PASS" if result["passed"] else "FAIL"), ""]
     for fmt, c in result["counts"].items():
         lines.append(f"- {fmt}: numbers checked {c['checked']}, matched {c['matched']}, failed {c['failed']}, uncovered digits {c['uncovered']}")
     lines += [f"- problem: {p}" for p in result["problems"]]
-    (d / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (d / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
 
 
 def _fail_with_reason(reason, out_dir):
@@ -383,7 +383,7 @@ def _fail_with_reason(reason, out_dir):
         while target.exists():
             n += 1
             target = d / f"crosscheck_error_{n}.txt"
-        target.write_text("crosscheck could not run (exit 2, not a mismatch)\n" + reason + "\n", encoding="utf-8")
+        target.write_text("crosscheck could not run (exit 2, not a mismatch)\n" + reason + "\n", encoding="utf-8", newline="\n")
         print(f"reason also written to {target}", file=sys.stderr)
     except Exception as e:  # even the error file failed: stderr above already carries the reason
         print(f"(could not write crosscheck_error.txt: {type(e).__name__}: {e})", file=sys.stderr)
@@ -417,7 +417,7 @@ def _run_main(args):
         finally:
             driver.close()
         out_dir.mkdir(parents=True, exist_ok=True)
-        (out_dir / "graph_snapshot.json").write_text(json.dumps(rows, indent=1, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+        (out_dir / "graph_snapshot.json").write_text(json.dumps(rows, indent=1, ensure_ascii=False, sort_keys=True), encoding="utf-8", newline="\n")
     result = run(d, rows)
     out_dir.mkdir(parents=True, exist_ok=True)
     write_outputs(result, out_dir)

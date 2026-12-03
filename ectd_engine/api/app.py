@@ -2,7 +2,9 @@
 import csv
 import json
 import logging
+import re
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -17,6 +19,9 @@ from ectd_engine.ledger import run as ledger_run
 
 log = logging.getLogger("ectd_engine.api")
 NOT_LOCAL_NOTE = "local demo, not a validated Part 11 system"
+MAX_FAILS = 5                                   # T-088: this many wrong passwords ...
+WINDOW = timedelta(minutes=15)                  # ... within this time lock the user for the same time
+_SAFE_ID = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
 
 
 @dataclass
@@ -29,6 +34,10 @@ class Settings:
     key_file: Optional[str] = None
     root: Path = field(default_factory=lambda: core.REPO_ROOT)
     csv_path: Optional[Path] = None
+    now: Optional[Callable[[], datetime]] = None       # tests set a clock; default = the real UTC time
+
+    def clock(self):
+        return self.now() if self.now else datetime.now(timezone.utc)
 
     def connect(self):
         if self.conn_factory:
@@ -92,6 +101,34 @@ def verify_result(conn, key, run_id, settings):
     return {"ok": res.ok, "reason": res.reason or None, "seq": s(res.seq), "message": res.message, "rows": str(res.rows)}
 
 
+def safe_user(user_id):
+    """The user id as written to the ledger: only a plain id is kept; anything else is replaced so a log line cannot be forged or flooded."""
+    return user_id if _SAFE_ID.match(user_id or "") else "(invalid id)"
+
+
+def lock_state(rows, user_id, now):
+    """(locked_until or None, failures since the last lock/success inside the window) for one user, read from the ledger rows
+    (SIGN_FAILED / SIGN_LOCKED / SIGNATURE), so a restart of the server forgets nothing."""
+    start, locked_until = now - WINDOW, None
+    fails = 0
+    for r in rows:
+        if r[3] not in (ledger_run.SIGN_FAILED, ledger_run.SIGN_LOCKED, "SIGNATURE"):
+            continue
+        body = core.parse_payload_strict(r[4])
+        if not isinstance(body, dict) or body.get("user_id") != user_id:
+            continue
+        at = datetime.fromisoformat(r[1])
+        if r[3] == "SIGNATURE":
+            fails = 0                                      # a good signature clears the count
+        elif r[3] == ledger_run.SIGN_LOCKED:
+            fails = 0
+            if at + WINDOW > now:
+                locked_until = at + WINDOW
+        elif at > start:
+            fails += 1
+    return locked_until, fails
+
+
 def approval_state(conn, key, run_id, settings):
     """Approved only if verify --run passes AND at least one valid 'approve' signature names the CURRENT record hash (docx sha256 of RENDER).
     The same user signing twice counts once. Signatures for an older record hash are listed as stale and never count."""
@@ -102,6 +139,8 @@ def approval_state(conn, key, run_id, settings):
     sigs = [e for e in evs if e[3] == "SIGNATURE"]
     fresh = [e for e in sigs if e[4].get("meaning") == "approve" and e[4].get("record_sha256") == current and current]
     approvers = sorted({e[4]["user_id"] for e in fresh})
+    valid = [{"seq": str(e[0]), "user_id": e[4]["user_id"], "meaning": e[4].get("meaning"), "signed_at_utc": e[4].get("signed_at_utc")}
+             for e in sigs if current and e[4].get("record_sha256") == current]       # T-088: only signatures for the CURRENT record
     stale = sum(1 for e in sigs if e[4].get("record_sha256") != current)
     if not res["ok"]:
         reason = "RUN_VERIFY_FAILED: " + (res["reason"] or "")
@@ -110,7 +149,7 @@ def approval_state(conn, key, run_id, settings):
     else:
         reason = ""
     return {"run_id": run_id, "approved": res["ok"] and bool(approvers), "reason": reason or None, "record_sha256": current,
-            "approvers": approvers, "approval_count": str(len(approvers)), "stale_signatures": str(stale), "verify": res, "note": NOT_LOCAL_NOTE}
+            "signatures": valid, "approvers": approvers, "approval_count": str(len(approvers)), "stale_signatures": str(stale), "verify": res, "note": NOT_LOCAL_NOTE}
 
 
 def create_app(settings=None):
@@ -262,23 +301,41 @@ def create_app(settings=None):
         if req.meaning not in ledger_run.SIGNATURE_MEANINGS:
             log.info("sign refused: unknown meaning (run %s)", req.run_id)
             raise HTTPException(400, f"unknown meaning; allowed: {', '.join(ledger_run.SIGNATURE_MEANINGS)}")
+        if len(req.password) > users.MAX_PASSWORD:                           # before any hashing
+            raise HTTPException(400, f"password is longer than {users.MAX_PASSWORD} characters")
+        uid = safe_user(req.user_id)
         conn = cfg.connect()
         try:
+            k = key()
+            now = cfg.clock()
+            locked_until, fails = lock_state(core.fetch_rows(conn, cfg.table), uid, now)
+            if locked_until:                                                 # locked: even the right password is not looked at
+                log.info("sign refused: user %s is locked", uid)
+                raise HTTPException(423, f"user is locked until {locked_until.isoformat(timespec='seconds')} after too many wrong passwords")
             name = users.check_password(conn, req.user_id, req.password, cfg.users_table)
             if name is None:                                                 # every time: the password is re-checked on each signature
-                log.info("sign refused: bad user or password (user %s, run %s)", req.user_id, req.run_id)
+                stamp = now.isoformat(timespec="microseconds")
+                core.append(conn, k, "api", ledger_run.SIGN_FAILED, {"user_id": uid, "reason": "BAD_USER_OR_PASSWORD", "attempt": fails + 1}, cfg.table, ts=stamp)
+                log.info("sign refused: bad user or password (user %s, run %s)", uid, req.run_id)
+                if fails + 1 >= MAX_FAILS:
+                    core.append(conn, k, "api", ledger_run.SIGN_LOCKED, {"user_id": uid, "reason": f"{MAX_FAILS}_FAILED_ATTEMPTS", "minutes": 15}, cfg.table, ts=stamp)
+                    raise HTTPException(423, "too many wrong passwords: user is locked for 15 minutes")
                 raise HTTPException(401, "user id or password is wrong")
             evs = need_run(conn, req.run_id)
             render = render_of(evs)
             if render is None:
                 raise HTTPException(409, f"run {req.run_id} has no RENDER event: nothing to sign")
             if req.record_sha256 != render["docx_sha256"]:
-                log.info("sign refused: record hash is not the current docx (user %s, run %s)", req.user_id, req.run_id)
+                log.info("sign refused: record hash is not the current docx (user %s, run %s)", uid, req.run_id)
                 raise HTTPException(409, "record_sha256 is not the current docx sha256 of this run (older or edited file)")
-            k = key()
-            chain = core.verify(conn, k, cfg.table, cfg.anchors_dir)
-            if not chain.ok:
-                raise HTTPException(409, f"ledger chain is not clean, not signing: {chain.reason}")
+            docx = Path(cfg.root) / render["docx_path"]
+            if not docx.is_file() or ledger_run.sha_file(docx) != req.record_sha256:
+                log.info("sign refused: the docx on disk is not the recorded one (user %s, run %s)", uid, req.run_id)
+                raise HTTPException(409, "the docx on disk no longer has this record_sha256 (edited or missing): nothing signed")
+            res = ledger_run.verify_run(conn, k, req.run_id, cfg.table, cfg.anchors_dir, base=cfg.root)
+            if not res.ok:                                                   # a failed, unfinished or changed run cannot be signed
+                log.info("sign refused: run does not verify (%s, run %s)", res.reason, req.run_id)
+                raise HTTPException(409, f"run does not verify, not signing: {res.reason}: {res.message}")
             led = ledger_run.RunLedger(conn, k, run_id=req.run_id, table=cfg.table, anchors_dir=cfg.anchors_dir)
             row = led.signature(req.user_id, name, req.meaning, req.record_sha256)
             log.info("signed: user %s run %s meaning %s ledger seq %s", req.user_id, req.run_id, req.meaning, row[0])

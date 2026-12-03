@@ -23,7 +23,10 @@ RUN_ORDER = "RUN_ORDER"
 RUN_NOT_ANCHORED = "RUN_NOT_ANCHORED"
 PROMPT_HASH_MISMATCH = "PROMPT_HASH_MISMATCH"
 RENDER_MISMATCH = "RENDER_MISMATCH"
-TRACE_MISSING = "TRACE_MISSING"                 # the run says it was traced but the TRACE row or trace.jsonl is gone
+GRAPH_MISMATCH = "GRAPH_MISMATCH"               # T-088: graph_snapshot.json is missing or no longer has the hash written at run time
+SIGN_FAILED = "SIGN_FAILED"                     # T-088: ledger event types for a refused password
+SIGN_LOCKED = "SIGN_LOCKED"
+TRACE_MISSING = "TRACE_MISSING"                # the run says it was traced but the TRACE row or trace.jsonl is gone
 TRACE_MISMATCH = "TRACE_MISMATCH"               # trace.jsonl no longer has the hash written at run time
 TRACE_COUNT_MISMATCH = "TRACE_COUNT_MISMATCH"   # hash fits but the span count (or writer-call span count) does not
 
@@ -126,7 +129,12 @@ class RunLedger:
 
     def graph_written(self, snapshot_path, nodes, edges):
         """nodes = facts in the graph snapshot; edges = slot-to-fact links of the writer units."""
-        self.event("GRAPH_WRITTEN", {"nodes": nodes, "edges": edges, "graph_sha256": sha_file(snapshot_path)})
+        body = {"nodes": nodes, "edges": edges, "graph_sha256": sha_file(snapshot_path)}
+        try:
+            body["graph_path"] = rel_path(snapshot_path, self.base)       # T-088: so verify --run can re-hash the snapshot later
+        except core.LedgerError:
+            pass                                                        # outside the base folder: stays like the old rows (no path)
+        self.event("GRAPH_WRITTEN", body)
 
     def writer_calls(self, attempts, model):
         """One WRITER_CALL per asked draft: model, frozen prompt hash, draft hash, attempt number."""
@@ -241,7 +249,7 @@ def verify_run(conn, key, run_id, table=core.DEFAULT_TABLE, anchors_dir=None, pr
             return bad(ends[0][0], RUN_EVENT_MISSING, f"run {run_id} has no {name} event")
     order = []
     for _, kind, _ in events:
-        if kind not in ("HUMAN_ACTION", "SIGNATURE") and (not order or order[-1] != kind or kind != "WRITER_CALL"):
+        if kind not in ("HUMAN_ACTION", "SIGNATURE", SIGN_FAILED, SIGN_LOCKED) and (not order or order[-1] != kind or kind != "WRITER_CALL"):
             order.append(kind)
     traces = [e for e in events if e[1] == "TRACE"]
     if len(traces) > 1 or (traces and order[-2:-1] != ["TRACE"]):    # at most one TRACE, right before RUN_END
@@ -266,6 +274,15 @@ def verify_run(conn, key, run_id, table=core.DEFAULT_TABLE, anchors_dir=None, pr
             return bad(render[0], RENDER_MISMATCH, f"RENDER {kind} file is missing: {path}")
         if sha_file(path) != render[2][f"{kind}_sha256"]:
             return bad(render[0], RENDER_MISMATCH, f"RENDER {kind} file on disk no longer matches the hash written at run time: {path}")
+    graph = next((e for e in events if e[1] == "GRAPH_WRITTEN"), None)
+    if graph:
+        gp = graph[2].get("graph_path")
+        gpath = base / gp if gp else (base / render[2]["docx_path"]).parent.parent / "graph_snapshot.json"     # old rows: next to the render folders
+        if gp or gpath.is_file():                                      # an old row without a path whose file is not where we expect: skipped as before
+            if not gpath.is_file():
+                return bad(graph[0], GRAPH_MISMATCH, f"graph snapshot file is missing: {gpath}")
+            if sha_file(gpath) != graph[2]["graph_sha256"]:
+                return bad(graph[0], GRAPH_MISMATCH, f"graph snapshot on disk no longer matches the hash written at run time: {gpath}")
     if traces:
         problem = check_trace(base, traces[0], sum(1 for e in events if e[1] == "WRITER_CALL"))
         if problem:

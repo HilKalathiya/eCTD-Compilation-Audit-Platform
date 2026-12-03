@@ -22,18 +22,19 @@ It binds to `127.0.0.1` only; there is no option to change that. Users are made 
 | `GET /sources/{fact_id}[?run_id=]` | where the fact comes from: `csv_row` (file, row number, the CSV cells) or `pdf_page` (file, page) |
 | `GET /verdicts/{run_id}` | VALIDATOR and CROSSCHECK events, the verify result, and the cross-check number table |
 | `POST /sign` | `{run_id, record_sha256, meaning, user_id, password}` -> writes a `SIGNATURE` ledger event |
-| `GET /approval/{run_id}` | `approved` true/false, why, approvers, stale signatures, verify result |
+| `GET /approval/{run_id}` | `approved` true/false, why, `signatures` (only those for the current record: seq, user, meaning, time), approvers, stale count, verify result |
 
 Every value is a string (or null), never a float; ledger counts that are ints stay ints.
 
 ## POST /sign, in order
-1. `meaning` must be `author`, `review` or `approve` (else 400).
-2. The password is checked **every time** against the scrypt hash (else 401; same answer for an unknown user).
-3. The run must exist and have a RENDER (404 / 409).
-4. `record_sha256` must equal the docx sha256 in that run's RENDER (else 409: older or edited file).
-5. The ledger chain must verify (else 409). The row is written with actor = user id and payload `user_id, printed_name, meaning, record_sha256, signed_at_utc, run_id`, then anchored at once. **No password, no hash, no salt in the ledger or in any answer or log.** A 422 for a bad body lists only where and what, never the input.
+1. `meaning` must be `author`, `review` or `approve` (else 400). A password longer than 1024 characters is refused with 400 **before any hashing** (`adduser` refuses it too).
+2. **Lock-out (T-088):** 5 wrong passwords for one user id within 15 minutes lock that user for 15 minutes. Locked = 423 even with the right password (the password is not looked at). The 5th wrong attempt itself answers 423; attempts 1-4 answer 401. Each wrong attempt writes a `SIGN_FAILED` ledger row (`user_id`, `reason` = `BAD_USER_OR_PASSWORD`, `attempt`), the lock writes `SIGN_LOCKED`; never the password. An unknown user id is counted and locked the same way (so the answer does not tell whether a user exists); an id that is not a plain id is written as `(invalid id)`. The count is read from the ledger, so a server restart forgets nothing; a good signature clears the count. Attempts made while locked write no new rows.
+3. The password is checked **every time** against the scrypt hash (else 401; same answer for an unknown user).
+4. The run must exist and have a RENDER (404 / 409).
+5. `record_sha256` must equal the docx sha256 in that run's RENDER **and** the sha256 of the docx on disk now (else 409, nothing written).
+6. `verify --run` must pass for that run now (else 409 with its reason, e.g. `RUN_INCOMPLETE` for a FAILED run, `GRAPH_MISMATCH`, `RENDER_MISMATCH`). A signature on a broken or changed record is never written. The row is written with actor = user id and payload `user_id, printed_name, meaning, record_sha256, signed_at_utc, run_id`, then anchored at once. **No password, no hash, no salt in the ledger or in any answer or log.** A 422 for a bad body lists only where and what, never the input.
 
-Signing is not blocked by the content rules (full rules come in C4.9).
+Signing is not blocked by the content rules beyond `verify --run` (full rules come in C4.9).
 
 ## GET /approval, the rule
 `approved` only if (1) `verify --run` passes for the run now (chain, anchors, files unchanged), and (2) at least one `approve` SIGNATURE names the **current** docx sha256. The same user signing `approve` twice is one approval (`approval_count` counts people). A signature for an older hash is `stale` and never counts.
@@ -49,8 +50,10 @@ Signing is not blocked by the content rules (full rules come in C4.9).
 | (g) same user `approve` twice | `approval_count` "1" |
 | (h) password in any answer, log, ledger row or user row | test fails (and the leak check is itself shown to fire) |
 
+T-088 planted cases (`tests/test_api_t088.py`): sign a FAILED run, an unfinished run, an old hash, a docx edited after the run, a deleted docx, a changed graph snapshot: all 409, no row. 5 wrong passwords then the right one: 423, with 5 `SIGN_FAILED` + 1 `SIGN_LOCKED` rows. A 5000-character password: 400, nothing hashed, nothing written. A CRLF-converted `graph_snapshot.json`: `verify --run` gives `GRAPH_MISMATCH`.
+
 ## Limits, said plainly
-- Local demo. No identity provider, no session or lock-out policy, no password reset, no roles (anyone with a user may sign any meaning).
+- Local demo. No identity provider, no session policy (the lock-out above is the only guessing protection; the 127.0.0.1 binding is the other), no password reset, no roles (anyone with a user may sign any meaning).
 - The read endpoints need no login (localhost only).
 - A signature binds to the docx hash only; html and other files are covered by `verify --run`, not by the signature.
 - Someone with the ledger key and database admin rights can rewrite the chain (see docs/LEDGER.md).

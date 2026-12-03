@@ -46,7 +46,7 @@ class Say:
     """Prints a line and (with --log) also saves it, so the saved console file is written by this script itself."""
 
     def __init__(self, log_path=None):
-        self.fh = open(log_path, "w", encoding="utf-8") if log_path else None
+        self.fh = open(log_path, "w", encoding="utf-8", newline="\n") if log_path else None
 
     def __call__(self, text=""):
         print(text, flush=True)
@@ -228,7 +228,7 @@ def plant_wrong_number(render_dir, work_dir):
     text = html.read_text(encoding="utf-8")
     m = re.search(r'<span class="n" data-src="([^"]*expiry_period_proposed[^"]*)">(\d+)</span>', text)
     old, new = m.group(2), str(int(m.group(2)) + 12)
-    html.write_text(text[:m.start(2)] + new + text[m.end(2):], encoding="utf-8")
+    html.write_text(text[:m.start(2)] + new + text[m.end(2):], encoding="utf-8", newline="\n")
     return copy, old, new, m.group(1)
 
 
@@ -556,7 +556,7 @@ def _run(args, out, say, results, plant_number, plant_draft, led=None):
     summary = {"run_fingerprint": fingerprint, "steps_ok": {str(k): v for k, v in sorted(results.items())}, "plant_number_rejected": results[5],
                "plant_digit_rejected": results[6], "mock": args.mock, "synthetic": args.synthetic, "source_trace": trace, "hashes": hashes,
                "ledger_run_id": led.run_id if led else None}
-    (out / "demo_result.json").write_text(json.dumps(summary, indent=1), encoding="utf-8")
+    (out / "demo_result.json").write_text(json.dumps(summary, indent=1), encoding="utf-8", newline="\n")
     say("\nSTEPS 1-4 %s | PLANT 1 %s | PLANT 2 %s" % ("PASS" if all(results[i] for i in (1, 2, 3, 4)) else "FAIL", "rejected" if results[5] else "ACCEPTED (BAD)",
                                                        "rejected" if results[6] else "ACCEPTED (BAD)"))
     say("DEMO %s (exit %d)" % ("PASSED" if ok else "FAILED", 0 if ok else 1))

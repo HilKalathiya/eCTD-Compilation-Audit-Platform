@@ -12,6 +12,7 @@ _TABLE_RE = re.compile(r"^[a-z_][a-z0-9_]{0,40}$")
 _ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
 SCRYPT_N, SCRYPT_R, SCRYPT_P, DKLEN = 2 ** 14, 8, 1, 32
 MIN_PASSWORD = 8
+MAX_PASSWORD = 1024        # T-088: longer passwords are refused before any hashing (hashing a huge text is a cheap way to slow the server)
 
 
 class UserError(Exception):
@@ -50,6 +51,8 @@ def add_user(conn, user_id, printed_name, password, table=DEFAULT_USERS_TABLE):
         raise UserError("printed name is required (it is written next to every signature)")
     if len(password or "") < MIN_PASSWORD:
         raise UserError(f"password must have at least {MIN_PASSWORD} characters")
+    if len(password) > MAX_PASSWORD:
+        raise UserError(f"password must have at most {MAX_PASSWORD} characters")
     ensure_table(conn, table)
     salt = os.urandom(16)
     try:

@@ -282,14 +282,14 @@ def write_reference(task, rows, folder):
     (p8 / "p83_public.md").write_text(
         f"The proposed shelf life is {v['shelf']} months when stored at {v['st_low']}°C to {v['st_high']}°C. "
         f"Excursions are permitted from {v['ex_low']}°C to {v['ex_high']}°C. "
-        f"Stability was demonstrated for {v['long']} months at long-term conditions and {v['accel']} months at accelerated conditions.\n", encoding="utf-8")
+        f"Stability was demonstrated for {v['long']} months at long-term conditions and {v['accel']} months at accelerated conditions.\n", encoding="utf-8", newline="\n")
     for g in task["results"]:
         st = MG.stats(rows, g["condition"], g["attribute"])
         (p8 / f"demo_{_slug(g['condition'])}_{_slug(g['attribute'])}.md").write_text(
             f"### 3.2.P.8.3 Stability: {g['attribute']} at {g['condition']} (illustrative demonstration data)\n\n"
             f"In illustrative demonstration data, {g['attribute']} at {g['condition']} ranged from {st['low']['value_text']} to "
-            f"{st['high']['value_text']} over {st['n']} time points.\n", encoding="utf-8")
-    with open(root / "p5_placements.jsonl", "w", encoding="utf-8") as fh:
+            f"{st['high']['value_text']} over {st['n']} time points.\n", encoding="utf-8", newline="\n")
+    with open(root / "p5_placements.jsonl", "w", encoding="utf-8", newline="\n") as fh:
         for i, s in enumerate(task["spec"]):
             fh.write(json.dumps({"section": f"3.2.P.5.6/w{i:03d}_{rows[s['fact_id']]['attribute']}/justification", "id": "limit",
                                  "text": rows[s["fact_id"]]["value_text"]}) + "\n")
