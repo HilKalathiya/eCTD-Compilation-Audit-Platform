@@ -8,11 +8,12 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, List, Literal, Optional
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from ectd_engine.api import dossier, section_doc, users
 from ectd_engine.ledger import core
@@ -62,11 +63,10 @@ class SignRequest(BaseModel):
 
 
 class DraftPart(BaseModel):
-    """One piece of an edited block: plain text, or a fact chip (fact_id; a chip with no fact_id is typed-out text and is checked as text)."""
+    """One piece of an edited block: plain text, or a fact chip. A chip is a pointer: fact_id only (T-091; section_doc.precheck_draft refuses any other field with 400)."""
     t: Literal["text", "chip"]
     text: Optional[str] = Field(default=None, max_length=section_doc.MAX_PART)
     fact_id: Optional[str] = Field(default=None, max_length=300)
-    value: Optional[str] = Field(default=None, max_length=100)
 
 
 class DraftBlock(BaseModel):
@@ -283,13 +283,42 @@ def create_app(settings=None):
         return {"run_id": run_id, "blocks": doc["blocks"],
                 "checklist": {"gates": {g: s(v) for g, v in sorted(gates.items())}, "chips": doc["counts"]}, "note": NOT_LOCAL_NOTE}
 
+    async def read_capped(request):
+        """The body bytes, stopping as soon as they pass the size limit (413). Nothing is parsed or looked up before this."""
+        too_big = HTTPException(413, f"a draft body may be at most {section_doc.MAX_BODY // 1024} KB")
+        length = request.headers.get("content-length")
+        if length and length.isdigit() and int(length) > section_doc.MAX_BODY:
+            raise too_big
+        body = bytearray()
+        async for chunk in request.stream():
+            body += chunk
+            if len(body) > section_doc.MAX_BODY:
+                raise too_big
+        return bytes(body)
+
     @app.post("/sections/{run_id}/draft-text")
-    def post_draft_text(run_id: str, req: DraftRequest):
+    async def post_draft_text(run_id: str, request: Request):
+        raw = await read_capped(request)
+        return await run_in_threadpool(handle_draft_text, run_id, raw)
+
+    def handle_draft_text(run_id, raw):
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            raise HTTPException(400, "the body is not valid JSON")
+        try:
+            section_doc.precheck_draft(data)
+        except section_doc.DraftError as e:
+            raise HTTPException(e.status, e.message)
+        try:
+            req = DraftRequest.model_validate(data)
+        except ValidationError as e:
+            raise RequestValidationError(e.errors())
         if not _SAFE_ID.match(run_id):
             raise HTTPException(400, "run id has characters that are not allowed")
         _evs, rdir, doc = run_doc(run_id)
-        blocks = [{"id": b.id, "type": b.type, "parts": [p.model_dump() for p in b.parts]} for b in req.blocks]
-        verdict = section_doc.check_draft(section_doc.chip_ids(doc["blocks"]), blocks, section_doc.read_placement_labels(rdir))
+        blocks = [{"id": b.id, "type": b.type, "parts": [p.model_dump(exclude_none=True) for p in b.parts]} for b in req.blocks]
+        verdict = section_doc.check_draft(section_doc.chip_ids(doc["blocks"]), blocks)
         saved = None if req.dry_run else section_doc.save_draft(cfg.root, run_id, blocks, verdict)
         return {"run_id": run_id, "dry_run": req.dry_run, "verdict": verdict["verdict"], "problems": verdict["problems"], "untraced": verdict["untraced"],
                 "chip_removed": verdict["chip_removed"], "removed": verdict["removed"], "saved_folder": saved, "note": NOT_LOCAL_NOTE}

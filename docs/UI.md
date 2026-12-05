@@ -28,7 +28,7 @@ Python only (`ectd_engine/api/dossier.py`). The page never adds, divides or roun
 ## Section workspace (T-090, C4.6)
 Click **Open** on a section row and the page shows that section's newest run: the rendered text on a serif "paper" canvas in a Tiptap editor, an outline (headings) and a checklist on the left. Calls: `GET /sections/{run_id}/doc` and `POST /sections/{run_id}/draft-text` (docs/API.md style, local only). Not in this task: evidence panel / click-to-source (C4.7), signing changes.
 
-**Every number is a locked fact chip** (a node that is `atom`: no cursor inside). While a chip is selected, typing, pasting and printable keys do nothing. Backspace/Delete remove the WHOLE chip; the check then answers `CHIP_REMOVED` and the page shows "Chip removed (blocker)". Copying a chip is fine (it still points at a fact); a chip whose fact id is not in the run is refused (`UNKNOWN_CHIP`).
+**Every number is a locked fact chip** (a node that is `atom`: no cursor inside). While a chip is selected, typing, pasting and printable keys do nothing. Backspace/Delete remove the WHOLE chip; the check then answers `CHIP_REMOVED` and the page shows "Chip removed (blocker)". **A chip is a pointer, never a value (T-091).** The page sends a chip as `{t:"chip", fact_id}` and nothing else; a number with no fact id goes as plain text (its digits are then checked). The API answers 400 to any chip with a `value`, `state`, `unit` or other field, and to a chip with no fact id (nothing is saved). Saved drafts (`draft_text.json`, `draft_text.txt`) hold `[[fact_id]]` only; a reader fills the value from the run's fact store (`section_doc.fill_values`), so a forged value cannot live in a file. The chips must be the run's chips: same fact ids, same count, same order, else the check fails with `CHIP_REMOVED`, `CHIP_DUPLICATED` or `CHIP_ORDER_CHANGED`; a fact id that is not one of the run's gives `UNKNOWN_FACT`. **Limits:** a body over 200 KB, or over 500 parts in all, is 413 (decided before the JSON is parsed or any run file is read).
 
 | Chip state | Decided by Python when | Colour |
 |---|---|---|
@@ -46,7 +46,7 @@ Order when several apply: UNTRACED, MISMATCH, STALE, HUMAN_REVIEW, VERIFIED. The
 
 **Dossier fix.** A run whose docx stem is not in `SECTION_OF_STEM` is shown as section `UNMAPPED` (module "Unmapped runs") with blocker `UNMAPPED_SECTION`; it is never placed under 2.3. Only the newest unmapped run is listed.
 
-**Guard.** `npm run test|build|dev|lint` is allowed only while `web/package.json` scripts equal the strings pinned in `tools/bash_guard.py` (`NPM_SCRIPT_PINS`). Changing a script needs a task card that changes the pin.
+**Guard.** `npm run test|build|dev|lint` is allowed only while `web/package.json` scripts equal the strings pinned in `tools/bash_guard.py` (`NPM_SCRIPT_PINS`). Changing a script needs a task card that changes the pin. Since T-091 `npm ci` and every `npm run X` are also refused unless `scripts` holds ONLY those 4 names (any `pre*`/`post*`/`install`/`prepare`/other script is refused) and `package.json` has no `allowScripts` or `overrides` key; `npm ci` also needs all 4 values pinned.
 
 CORS now also allows `POST` with `Content-Type`, still only from the two dev origins.
 

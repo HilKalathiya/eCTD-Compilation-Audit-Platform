@@ -133,7 +133,22 @@ describe("section workspace", () => {
     });
     expect(document.querySelectorAll("[data-fact-chip]").length).toBe(4);
     expect((await screen.findByTestId("chip-removed")).textContent).toContain("Chip removed (blocker)");
-    expect(posts[posts.length - 1].blocks[2].parts.filter((p) => p.t === "chip")).toHaveLength(4); // the page only sent the text; the API decided
+    expect(posts[posts.length - 1].blocks[2].parts.filter((p) => p.t === "chip")).toHaveLength(3); // the page only sent the text; the API decided (the 4th number has no fact id, so it went as text)
+  });
+
+  it("sends every chip as a pointer: fact_id only, never a value, state or unit (a number with no fact id goes as text)", async () => {
+    serve();
+    const editor = await open();
+    act(() => {
+      editor.commands.insertContentAt(editor.state.doc.content.size - 2, " and so on");
+    });
+    await waitFor(() => expect(posts.length).toBeGreaterThan(0));
+    const parts = posts.at(-1)!.blocks.flatMap((b) => b.parts);
+    const chips = parts.filter((p) => p.t === "chip");
+    expect(chips).toHaveLength(4);
+    chips.forEach((p) => expect(Object.keys(p).sort()).toEqual(["fact_id", "t"]));
+    parts.filter((p) => p.t === "text").forEach((p) => expect(Object.keys(p).sort()).toEqual(["t", "text"]));
+    expect(JSON.stringify(posts.at(-1)!.blocks)).not.toMatch(/"value"|"state"|"unit"/);
   });
 
   it("a typed 12.5 in prose gets the untraced mark (the API decides, the page draws it)", async () => {

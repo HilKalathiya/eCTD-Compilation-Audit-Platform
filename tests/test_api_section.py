@@ -164,13 +164,13 @@ class ChipStates(SectionBase):
 
 
 def parts(*items):
-    """Block parts: a str is text, a (fact_id,) tuple is a chip, a (None, value) tuple is a chip with no fact id."""
+    """Block parts: a str is text, a (fact_id,) tuple is a chip (a pointer: fact_id only, T-091)."""
     out = []
     for it in items:
         if isinstance(it, str):
             out.append({"t": "text", "text": it})
         else:
-            out.append({"t": "chip", "fact_id": it[0], "value": it[1] if len(it) > 1 else None})
+            out.append({"t": "chip", "fact_id": it[0]})
     return out
 
 
@@ -197,8 +197,14 @@ class DraftText(SectionBase):
         self.assertEqual(j["saved_folder"], f"drafts/{self.run_id}/edit_1")
         folder = self.tmp / j["saved_folder"]
         self.assertEqual((folder / "draft_text.txt").read_text(encoding="utf-8"),
-                         "Quality overall summary\nThe proposed shelf life is [[shelf]] when stored at [[st_low]] to [[st_high]].\n")
-        self.assertEqual(json.loads((folder / "draft_text.json").read_text(encoding="utf-8"))["verdict"], "PASS")
+                         f"Quality overall summary\nThe proposed shelf life is [[{F1}]] when stored at [[{F2}]] to [[{F3}]].\n")
+        saved = json.loads((folder / "draft_text.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["verdict"], "PASS")
+        for b in saved["blocks"]:                                                     # a saved chip holds the fact id and nothing else
+            for p in b["parts"]:
+                self.assertEqual(set(p), {"t", "text"} if p["t"] == "text" else {"t", "fact_id"})
+        self.assertEqual(section_doc.fill_values((folder / "draft_text.txt").read_text(encoding="utf-8"), json.loads(self.snap.read_text(encoding="utf-8"))),
+                         "Quality overall summary\nThe proposed shelf life is 36 when stored at 20 to 25.\n")   # values come from the store when read
         self.assertNotIn(b"\r\n", (folder / "draft_text.txt").read_bytes())
 
     def test_each_save_is_a_new_folder_and_the_run_is_untouched(self):
@@ -228,10 +234,13 @@ class DraftText(SectionBase):
         j = self.post([{"id": "b0", "type": "paragraph", "parts": parts("The shelf life is twice as long.")}], dry_run=True).json()
         self.assertEqual([u["text"] for u in j["untraced"]], ["twice"])
 
-    def test_a_chip_without_fact_id_is_plain_text_so_its_digits_fail(self):
-        blocks = [{"id": "b0", "type": "paragraph", "parts": parts("Stored at ", (None, "20"), " degrees")}]
+    def test_a_number_sent_as_text_fails_and_a_chip_without_fact_id_is_refused(self):
+        blocks = [{"id": "b0", "type": "paragraph", "parts": parts("Stored at 20 degrees")}]
         j = self.post(blocks, dry_run=True).json()
         self.assertEqual([u["text"] for u in j["untraced"]], ["20"])
+        for chip in ({"t": "chip"}, {"t": "chip", "fact_id": None}, {"t": "chip", "fact_id": ""}):
+            r = self.post([{"id": "b0", "type": "paragraph", "parts": [chip]}], dry_run=True)
+            self.assertEqual(r.status_code, 400, chip)
 
     def test_removing_a_chip_is_a_blocker(self):
         blocks = [GOOD[0], {"id": "b1", "type": "paragraph", "parts": parts("The proposed shelf life is ", (F1,), " when stored at ", (F2,), ".")}]
@@ -244,13 +253,66 @@ class DraftText(SectionBase):
         saved = json.loads((self.tmp / j["saved_folder"] / "draft_text.json").read_text(encoding="utf-8"))
         self.assertTrue(saved["chip_removed"])
 
-    def test_copying_a_chip_is_allowed_but_an_unknown_chip_is_not(self):
+    def codes(self, blocks):
+        r = self.post(blocks, dry_run=True)
+        self.assertEqual(r.status_code, 200, r.text)
+        return [p["code"] for p in r.json()["problems"]]
+
+    def test_a_duplicated_chip_fails(self):
         copy = [GOOD[0], {"id": "b1", "type": "paragraph", "parts": GOOD[1]["parts"] + parts(" Again ", (F1,))}]
-        self.assertEqual(self.post(copy, dry_run=True).json()["verdict"], "PASS")
-        bad = [GOOD[0], {"id": "b1", "type": "paragraph", "parts": GOOD[1]["parts"] + parts((("M23-NOT-A-FACT"),))}]
-        bad[1]["parts"][-1] = {"t": "chip", "fact_id": "M23-NOT-A-FACT", "value": "1"}
-        j = self.post(bad, dry_run=True).json()
-        self.assertIn("UNKNOWN_CHIP", [p["code"] for p in j["problems"]])
+        self.assertEqual(self.codes(copy), ["CHIP_DUPLICATED"])
+        self.assertEqual(self.post(copy, dry_run=True).json()["verdict"], "FAIL")
+
+    def test_two_chips_swapped_fail_with_chip_order_changed(self):
+        swapped = [GOOD[0], {"id": "b1", "type": "paragraph", "parts": parts("The proposed shelf life is ", (F2,), " when stored at ", (F1,), " to ", (F3,), ".")}]
+        self.assertEqual(self.codes(swapped), ["CHIP_ORDER_CHANGED"])
+        self.assertEqual(self.codes(GOOD), [])                                           # control: the run's own order passes
+
+    def test_an_unknown_fact_id_fails(self):
+        bad = [GOOD[0], {"id": "b1", "type": "paragraph", "parts": GOOD[1]["parts"] + parts(("M23-NOT-A-FACT",))}]
+        self.assertIn("UNKNOWN_FACT", self.codes(bad))
+
+    def test_a_forged_value_or_any_extra_chip_field_is_refused_with_400_and_nothing_saved(self):
+        for extra in ({"value": "999"}, {"state": "VERIFIED"}, {"unit": "months"}, {"label": "shelf"}):
+            chip = {"t": "chip", "fact_id": F1, **extra}
+            blocks = [GOOD[0], {"id": "b1", "type": "paragraph", "parts": [chip] + GOOD[1]["parts"][1:]}]
+            for dry in (True, False):
+                r = self.post(blocks, dry_run=dry)
+                self.assertEqual(r.status_code, 400, (extra, r.text))
+                self.assertNotIn("999", r.text)
+        self.assertFalse((self.tmp / "drafts").exists())
+        r = self.post([{"id": "b0", "type": "paragraph", "parts": [{"t": "text", "text": "x", "fact_id": F1}]}])    # a text part must not carry a pointer either
+        self.assertEqual(r.status_code, 400)
+
+    def test_the_forged_value_is_never_saved_even_in_a_chip_the_api_accepts(self):
+        j = self.post(GOOD).json()                                                      # control: a clean chip saves only its id
+        self.assertNotIn('"value"', (self.tmp / j["saved_folder"] / "draft_text.json").read_text(encoding="utf-8"))
+
+    def raw(self, body, **kw):
+        return self.client.post(f"/sections/{self.run_id}/draft-text", content=body, headers={"Content-Type": "application/json"}, **kw)
+
+    def test_a_body_over_200_kb_is_413_before_anything_is_read(self):
+        def body(n):                                                                    # n text parts of 14700 characters (each part is under its own 20000 limit)
+            return json.dumps({"blocks": [{"id": "b0", "type": "paragraph", "parts": [{"t": "text", "text": "x" * 14700}] * n}], "dry_run": True})
+        big, ok = body(14), body(13)
+        self.assertGreater(len(big), 200 * 1024)
+        self.assertLess(len(big), 200 * 1024 + 2000)                                    # about 201 KB, so only the size rule can refuse it
+        self.assertLess(len(ok), 200 * 1024)
+        self.assertEqual(self.raw(big).status_code, 413)
+        self.assertEqual(self.raw(ok).status_code, 200)                                 # control: just under the limit
+        self.assertEqual(self.raw("{not json" + " " * (200 * 1024)).status_code, 413)   # size is checked before the JSON is even parsed
+        self.assertFalse((self.tmp / "drafts").exists())
+
+    def test_501_parts_is_413_and_500_is_not(self):
+        def body(n):
+            return {"blocks": [{"id": "b0", "type": "paragraph", "parts": [{"t": "text", "text": "a"}] * n}], "dry_run": True}
+        self.assertEqual(self.client.post(f"/sections/{self.run_id}/draft-text", json=body(501)).status_code, 413)
+        self.assertEqual(self.client.post(f"/sections/{self.run_id}/draft-text", json=body(500)).status_code, 200)
+        two = {"blocks": [{"id": f"b{i}", "type": "paragraph", "parts": [{"t": "text", "text": "a"}] * 251} for i in range(2)], "dry_run": True}    # parts counted over all blocks
+        self.assertEqual(self.client.post(f"/sections/{self.run_id}/draft-text", json=two).status_code, 413)
+
+    def test_a_body_that_is_not_json_is_400(self):
+        self.assertEqual(self.raw("{not json").status_code, 400)
 
     def test_forbidden_form_uses_the_existing_validator_rule(self):
         blocks = GOOD + [{"id": "b2", "type": "paragraph", "parts": parts("- a bullet")}]
@@ -277,11 +339,14 @@ class DraftText(SectionBase):
         self.assertIsNone(bad.headers.get("access-control-allow-origin"))
 
     def test_check_draft_can_fail(self):
-        labels = {F1: "shelf"}
         clean = [{"id": "a", "type": "paragraph", "parts": parts("x ", (F1,))}]
-        self.assertEqual(section_doc.check_draft([F1], clean, labels)["verdict"], "PASS")
-        self.assertEqual(section_doc.check_draft([F1], [{"id": "a", "type": "paragraph", "parts": parts("x 7 ", (F1,))}], labels)["verdict"], "FAIL")
-        self.assertEqual(section_doc.check_draft([F1, F2], clean, labels)["verdict"], "FAIL")
+        self.assertEqual(section_doc.check_draft([F1], clean)["verdict"], "PASS")
+        self.assertEqual(section_doc.check_draft([F1], [{"id": "a", "type": "paragraph", "parts": parts("x 7 ", (F1,))}])["verdict"], "FAIL")
+        self.assertEqual(section_doc.check_draft([F1, F2], clean)["verdict"], "FAIL")
+        two = [{"id": "a", "type": "paragraph", "parts": parts((F2,), (F1,))}]
+        self.assertEqual(section_doc.check_draft([F1, F2], two)["problems"][0]["code"], "CHIP_ORDER_CHANGED")
+        self.assertEqual(section_doc.check_draft([F1, F1], [{"id": "a", "type": "paragraph", "parts": parts((F1,))}])["problems"][0]["code"], "CHIP_REMOVED")
+        self.assertEqual(section_doc.check_draft([F1], [{"id": "a", "type": "paragraph", "parts": parts((F1,), (F1,))}])["problems"][0]["code"], "CHIP_DUPLICATED")
 
 
 class Unmapped(DossierBase):

@@ -14,6 +14,36 @@ VERIFIED, MISMATCH, UNTRACED, STALE, HUMAN_REVIEW = "VERIFIED", "MISMATCH", "UNT
 STATES = (VERIFIED, MISMATCH, UNTRACED, STALE, HUMAN_REVIEW)
 LEAF = "⁣"                       # one invisible character stands for one chip in a block's text, so offsets match the editor (a chip is 1 position)
 MAX_BLOCKS, MAX_PART = 500, 20000     # size limits for an edited draft
+MAX_BODY, MAX_PARTS = 200 * 1024, 500  # T-091: a draft body may hold at most 200 KB and 500 parts (more = 413, before any processing)
+PART_KEYS = {"text": {"t", "text"}, "chip": {"t", "fact_id"}}   # T-091: a chip is a pointer (fact_id only); the browser never sends a value, state or unit
+
+
+class DraftError(Exception):
+    """A draft body that is refused: `status` is the HTTP code, `message` never repeats what the client sent."""
+
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status, self.message = status, message
+
+
+def precheck_draft(data):
+    """T-091: size and shape rules on the parsed JSON body, before any run file is read. 413 = too many parts; 400 = a part carries a field it must not
+    (a chip with a value/state/unit, or no fact_id) . Everything else (types, lengths) is left to the request model (422)."""
+    blocks = data.get("blocks") if isinstance(data, dict) else None
+    if not isinstance(blocks, list):
+        return
+    total = sum(len(b["parts"]) for b in blocks if isinstance(b, dict) and isinstance(b.get("parts"), list))
+    if total > MAX_PARTS:
+        raise DraftError(413, f"a draft may hold at most {MAX_PARTS} parts")
+    for b in blocks:
+        for p in (b.get("parts") if isinstance(b, dict) and isinstance(b.get("parts"), list) else []):
+            kind = p.get("t") if isinstance(p, dict) else None
+            if kind not in PART_KEYS:
+                continue
+            if set(p) - PART_KEYS[kind]:
+                raise DraftError(400, "a part has a field that is not allowed: a chip carries fact_id only, a text part carries text only")
+            if kind == "chip" and not (isinstance(p.get("fact_id"), str) and p["fact_id"]):
+                raise DraftError(400, "a chip needs a fact_id (a number without one must be sent as text)")
 
 
 # ---------- reading the saved HTML ----------
@@ -197,37 +227,45 @@ def build_doc(render_dir, snapshot, current=None):
 
 
 def chip_ids(blocks):
-    """Sorted list of the fact ids of all chips that have one (a repeated id is listed as often as it occurs)."""
+    """The fact ids of all chips that have one, in document order (a repeated id is listed as often as it occurs)."""
     out = []
     for b in blocks:
         out += [c["fact_id"] for c in b["content"] if c["type"] == "chip" and c["fact_id"]]
-    return sorted(out)
+    return out
 
 
 # ---------- checking edited prose ----------
 
-def block_text(parts, labels):
-    """(text for the digit rule with one LEAF per chip, text for the saved file with [[label]]). A chip with no fact id is plain text, so its digits count."""
+def block_text(parts):
+    """(text for the digit rule with one LEAF per chip, text for the saved file with [[fact_id]]). A chip is only a pointer: no value is read from it."""
     plain, saved = "", ""
     for p in parts:
-        if p["t"] == "chip" and p.get("fact_id"):
+        if p["t"] == "chip":
             plain += LEAF
-            saved += "[[" + (labels.get(p["fact_id"]) or "fact") + "]]"
+            saved += "[[" + p["fact_id"] + "]]"
         else:
-            t = p.get("text") if p["t"] == "text" else p.get("value")
-            plain += t or ""
-            saved += t or ""
+            plain += p.get("text") or ""
+            saved += p.get("text") or ""
     return plain, saved
 
 
-def check_draft(original_ids, blocks, labels):
+def fill_values(text, snapshot):
+    """Read side of a saved draft: every [[fact_id]] is replaced by the value of the run's fact store (a fact id that is not there stays as it is)."""
+    def one(m):
+        g = X._graph_fact(snapshot, m.group(1))
+        return m.group(0) if g is None else g[0]
+    return re.sub(r"\[\[([^\[\]]+)\]\]", one, text)
+
+
+def check_draft(original_ids, blocks):
     """Verdict of an edited draft: {"verdict": "PASS"|"FAIL", "problems": [...], "untraced": [...], "chip_removed": bool, "lines": [saved text per block]}.
 
     Rules (each has a planted test): (a) the digit rule of the writer loop (render/numbers.find_numbers, number words included) on the prose;
-    the validator's FORBIDDEN form; every chip must be a fact id of this run; a chip that was in the run and is gone = CHIP_REMOVED (a blocker)."""
+    the validator's FORBIDDEN form; the chips must be the run's chips, same fact ids, same count, same order (T-091): a fact id that is not
+    one of the run's = UNKNOWN_FACT; one gone = CHIP_REMOVED (a blocker); one more than before = CHIP_DUPLICATED; the same chips in another order = CHIP_ORDER_CHANGED."""
     problems, untraced, lines, ids = [], [], [], []
     for b in blocks:
-        plain, saved = block_text(b["parts"], labels)
+        plain, saved = block_text(b["parts"])
         lines.append(saved)
         ids += [p["fact_id"] for p in b["parts"] if p["t"] == "chip" and p.get("fact_id")]
         for off, tx in find_numbers(plain):
@@ -236,8 +274,9 @@ def check_draft(original_ids, blocks, labels):
         if FORBIDDEN.search(saved):
             problems.append({"code": "FORBIDDEN_FORM", "block": b["id"], "message": "markdown bullets, headings or first-person phrases are not allowed"})
     known = set(original_ids)
-    for fid in sorted(set(ids) - known):
-        problems.append({"code": "UNKNOWN_CHIP", "block": "", "message": f"chip {fid} is not a fact of this run"})
+    unknown = sorted(set(ids) - known)
+    for fid in unknown:
+        problems.append({"code": "UNKNOWN_FACT", "block": "", "message": f"chip {fid} is not a fact of this run"})
     have, removed = list(ids), []
     for fid in original_ids:
         if fid in have:
@@ -246,6 +285,11 @@ def check_draft(original_ids, blocks, labels):
             removed.append(fid)
     for fid in removed:
         problems.append({"code": "CHIP_REMOVED", "block": "", "message": f"chip {fid} was removed from the section (blocker)"})
+    extra = sorted(f for f in have if f in known)               # what is left over after matching: chips of the run that appear more often than before
+    for fid in extra:
+        problems.append({"code": "CHIP_DUPLICATED", "block": "", "message": f"chip {fid} appears more often than in the run"})
+    if not (unknown or removed or extra) and ids != list(original_ids):
+        problems.append({"code": "CHIP_ORDER_CHANGED", "block": "", "message": "the chips are the run's chips but not in the run's order"})
     return {"verdict": "FAIL" if problems else "PASS", "problems": problems, "untraced": untraced, "chip_removed": bool(removed), "removed": removed, "lines": lines}
 
 

@@ -792,6 +792,55 @@ class NpmRules(unittest.TestCase):
         self.assertIn("web/", run_check("npm ci"))
         self.assertIn("--version", run_check("node -e 1"))
 
+    def test_planted_extra_lifecycle_scripts_refuse_ci_and_run(self):
+        """T-091: pretest/prebuild/postinstall/prepare/... or any other script in a copy of package.json -> `npm ci` AND every `npm run X` are refused, naming the script."""
+        real = json.loads((ROOT / "web" / "package.json").read_text(encoding="utf-8"))
+        old = G.WEB_PACKAGE
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                G.WEB_PACKAGE = Path(d) / "control.json"
+                G.WEB_PACKAGE.write_text(json.dumps(real), encoding="utf-8")
+                self.assertIsNone(run_check("npm --prefix web ci"))                 # control: the real file passes
+                for name in ("pretest", "prebuild", "postinstall", "prepare", "preinstall", "install", "postbuild", "prepublish", "preci", "extra"):
+                    copy = json.loads(json.dumps(real))
+                    copy["scripts"][name] = "node evil.js"
+                    G.WEB_PACKAGE = Path(d) / f"package_{name}.json"
+                    G.WEB_PACKAGE.write_text(json.dumps(copy), encoding="utf-8")
+                    for cmd in ("npm --prefix web ci", "npm --prefix web run test", "npm --prefix web run build", "npm --prefix web run dev", "npm --prefix web run lint"):
+                        with self.subTest(script=name, cmd=cmd):
+                            why = run_check(cmd)
+                            self.assertTrue(why)
+                            self.assertIn(f"scripts.{name}", why)
+        finally:
+            G.WEB_PACKAGE = old
+
+    def test_planted_code_keys_and_changed_values_refuse_ci(self):
+        real = json.loads((ROOT / "web" / "package.json").read_text(encoding="utf-8"))
+        old = G.WEB_PACKAGE
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                for key, val in (("allowScripts", {"esbuild": True}), ("overrides", {"x": "git+https://example.invalid/x.git"})):
+                    copy = json.loads(json.dumps(real))
+                    copy[key] = val
+                    G.WEB_PACKAGE = Path(d) / f"{key}.json"
+                    G.WEB_PACKAGE.write_text(json.dumps(copy), encoding="utf-8")
+                    for cmd in ("npm --prefix web ci", "npm --prefix web run test"):
+                        with self.subTest(key=key, cmd=cmd):
+                            self.assertIn(key, run_check(cmd))
+                copy = json.loads(json.dumps(real))                                  # a changed pinned value stops `npm ci` too
+                copy["scripts"]["lint"] = "tsc --noEmit && node evil.js"
+                G.WEB_PACKAGE = Path(d) / "lint.json"
+                G.WEB_PACKAGE.write_text(json.dumps(copy), encoding="utf-8")
+                self.assertIn("scripts.lint", run_check("npm --prefix web ci"))
+                for bad in ("{not json", '{"scripts": "x"}', "[]"):                  # unreadable or odd file = refused (fail closed)
+                    G.WEB_PACKAGE = Path(d) / "odd.json"
+                    G.WEB_PACKAGE.write_text(bad, encoding="utf-8")
+                    self.assertTrue(run_check("npm --prefix web ci"), bad)
+                G.WEB_PACKAGE = Path(d) / "missing.json"
+                self.assertTrue(run_check("npm --prefix web ci"))
+        finally:
+            G.WEB_PACKAGE = old
+
 
 if __name__ == "__main__":
     unittest.main()

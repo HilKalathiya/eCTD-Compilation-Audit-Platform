@@ -677,15 +677,46 @@ NPM_SCRIPT_PINS = {"test": "vitest run", "build": "tsc --noEmit && vite build",
 WEB_PACKAGE = ROOT / "web" / "package.json"
 
 
-def npm_script_reason(name):
-    """None if web/package.json scripts.<name> is exactly the pinned string; else a plain reason (unreadable file = refused)."""
+NPM_CODE_KEYS = ("allowScripts", "overrides")      # T-091: top-level keys of package.json that can change what code npm runs or fetches
+
+
+def npm_package_reason(what):
+    """T-091: None if web/package.json holds NO script other than the 4 pinned names (so no pre*/post*/install/prepare/other script can run behind the guard)
+    and no allowScripts/overrides key; else a plain reason. `what` names the command in the reason. Unreadable file = refused. Returns (reason, scripts)."""
     try:
-        scripts = json.loads(Path(WEB_PACKAGE).read_text(encoding="utf-8")).get("scripts", {})
-        have = scripts.get(name) if isinstance(scripts, dict) else None
+        pkg = json.loads(Path(WEB_PACKAGE).read_text(encoding="utf-8"))
+        scripts = pkg.get("scripts", {})
     except (OSError, ValueError, AttributeError):
-        return f"npm run {name}: web/package.json cannot be read, so the script is not checked"
-    if have != NPM_SCRIPT_PINS[name]:
+        return f"{what}: web/package.json cannot be read, so it is not checked", None
+    if not isinstance(pkg, dict) or not isinstance(scripts, dict):
+        return f"{what}: web/package.json has no usable scripts section", None
+    extra = sorted(set(scripts) - set(NPM_SCRIPT_PINS))
+    if extra:
+        return f"{what}: web/package.json scripts.{extra[0]} is not one of the 4 pinned scripts (a pre*/post*/install/prepare or other script would run unseen)", None
+    for k in NPM_CODE_KEYS:
+        if k in pkg:
+            return f"{what}: web/package.json has a '{k}' key (it can change which code npm runs)", None
+    return None, scripts
+
+
+def npm_script_reason(name):
+    """None if web/package.json has only the pinned script names and scripts.<name> is exactly the pinned string; else a plain reason."""
+    why, scripts = npm_package_reason(f"npm run {name}")
+    if why:
+        return why
+    if scripts.get(name) != NPM_SCRIPT_PINS[name]:
         return f"npm run {name}: web/package.json scripts.{name} is not the pinned command (a TASK CARD must change the pin in tools/bash_guard.py)"
+    return None
+
+
+def npm_ci_reason():
+    """`npm ci` runs install lifecycle scripts, so the whole scripts section must be exactly the 4 pinned commands (T-091)."""
+    why, scripts = npm_package_reason("npm ci")
+    if why:
+        return why
+    for name, pin in NPM_SCRIPT_PINS.items():
+        if scripts.get(name) != pin:
+            return f"npm ci: web/package.json scripts.{name} is not the pinned command (a TASK CARD must change the pin in tools/bash_guard.py)"
     return None
 
 
@@ -715,7 +746,7 @@ def npm_reason(args, ctx):
     if posixpath.normpath(target).lower() != _norm(ROOT).lower().rstrip("/") + "/web":
         return "npm runs only inside web/ (use: npm --prefix web ...)"
     if words == ["ci"]:
-        return None
+        return npm_ci_reason()
     if len(words) == 2 and words[0] == "run" and words[1] in NPM_SCRIPTS:
         return npm_script_reason(words[1])
     return "npm: only `npm ci` and `npm run test|build|dev|lint` are allowed"

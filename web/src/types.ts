@@ -49,12 +49,8 @@ export interface SectionDoc {
   note: string;
 }
 
-export interface DraftPart {
-  t: "text" | "chip";
-  text?: string;
-  fact_id?: string | null;
-  value?: string;
-}
+/** A text part carries `text` only; a chip carries `fact_id` only (a pointer: the API refuses any value, state or unit). */
+export type DraftPart = { t: "text"; text: string } | { t: "chip"; fact_id: string };
 
 export interface DraftBlock {
   id: string;

@@ -30,13 +30,19 @@ export function toBlocks(editor: Editor): DraftBlock[] {
   const out: DraftBlock[] = [];
   editor.state.doc.forEach((node, _offset, index) => {
     const parts: DraftPart[] = [];
+    const addText = (text: string) => {
+      const last = parts[parts.length - 1];
+      if (last && last.t === "text") last.text += text;
+      else parts.push({ t: "text", text });
+    };
     node.forEach((child) => {
       if (child.isText) {
-        const last = parts[parts.length - 1];
-        if (last && last.t === "text") last.text = (last.text ?? "") + (child.text ?? "");
-        else parts.push({ t: "text", text: child.text ?? "" });
+        addText(child.text ?? "");
       } else if (child.type.name === "factChip") {
-        parts.push({ t: "chip", fact_id: (child.attrs.factId as string | null) ?? null, value: child.attrs.value as string });
+        const factId = child.attrs.factId as string | null;
+        // A chip is a pointer: only its fact id leaves the page. A number with no fact id is not a pointer, so it goes as plain text and the API checks its digits.
+        if (factId) parts.push({ t: "chip", fact_id: factId });
+        else addText(String(child.attrs.value ?? ""));
       }
     });
     const type = node.type.name === "heading" ? "heading" : node.attrs.blockType === "row" ? "row" : "paragraph";
