@@ -1,5 +1,6 @@
 """The FastAPI app: read endpoints over the ledger and the saved run files, and POST /sign (Part 11 style e-signature) with GET /approval."""
 import csv
+import hashlib
 import json
 import logging
 import re
@@ -12,10 +13,10 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field, ValidationError
 
-from ectd_engine.api import dossier, section_doc, users
+from ectd_engine.api import dossier, evidence, section_doc, users
 from ectd_engine.ledger import core
 from ectd_engine.ledger import run as ledger_run
 
@@ -39,6 +40,8 @@ class Settings:
     csv_path: Optional[Path] = None
     now: Optional[Callable[[], datetime]] = None       # tests set a clock; default = the real UTC time
     current_facts: Optional[Callable[[], Any]] = None  # T-090: the fact store as it is NOW (for the STALE chip state); tests set it, default = CSV + specification store
+    spec_csv: Optional[Path] = None                    # T-092: the specification CSV the evidence panel may show (default data/specs/lek_spec.csv)
+    evidence_pdfs: Optional[dict] = None               # T-092: {pdf id: (path, expected sha256)}; default = the guideline PDFs listed in SOURCES.md
 
     def clock(self):
         return self.now() if self.now else datetime.now(timezone.utc)
@@ -274,11 +277,11 @@ def create_app(settings=None):
             current = cfg.current_facts() if cfg.current_facts else fact_rows(None)
         except Exception:                                  # the fact store of now cannot be read: no chip is called STALE
             current = None
-        return evs, rdir, section_doc.build_doc(rdir, snapshot, current)
+        return evs, rdir, section_doc.build_doc(rdir, snapshot, current), snapshot, current
 
     @app.get("/sections/{run_id}/doc")
     def get_section_doc(run_id: str):
-        evs, _rdir, doc = run_doc(run_id)
+        evs, _rdir, doc, _snap, _cur = run_doc(run_id)
         gates = next((e[4].get("gates", {}) for e in reversed(evs) if e[3] == "VALIDATOR"), {})
         return {"run_id": run_id, "blocks": doc["blocks"],
                 "checklist": {"gates": {g: s(v) for g, v in sorted(gates.items())}, "chips": doc["counts"]}, "note": NOT_LOCAL_NOTE}
@@ -302,26 +305,34 @@ def create_app(settings=None):
         return await run_in_threadpool(handle_draft_text, run_id, raw)
 
     def handle_draft_text(run_id, raw):
+        too_deep = HTTPException(400, "the body is nested too deeply")      # T-092: a deeply nested body is a 400, never a 500
         try:
             data = json.loads(raw)
+        except RecursionError:
+            raise too_deep
         except ValueError:
             raise HTTPException(400, "the body is not valid JSON")
         try:
             section_doc.precheck_draft(data)
         except section_doc.DraftError as e:
             raise HTTPException(e.status, e.message)
+        except RecursionError:
+            raise too_deep
         try:
             req = DraftRequest.model_validate(data)
         except ValidationError as e:
             raise RequestValidationError(e.errors())
+        except RecursionError:
+            raise too_deep
         if not _SAFE_ID.match(run_id):
             raise HTTPException(400, "run id has characters that are not allowed")
-        _evs, rdir, doc = run_doc(run_id)
+        _evs, rdir, doc, snapshot, current = run_doc(run_id)
         blocks = [{"id": b.id, "type": b.type, "parts": [p.model_dump(exclude_none=True) for p in b.parts]} for b in req.blocks]
         verdict = section_doc.check_draft(section_doc.chip_ids(doc["blocks"]), blocks)
         saved = None if req.dry_run else section_doc.save_draft(cfg.root, run_id, blocks, verdict)
         return {"run_id": run_id, "dry_run": req.dry_run, "verdict": verdict["verdict"], "problems": verdict["problems"], "untraced": verdict["untraced"],
-                "chip_removed": verdict["chip_removed"], "removed": verdict["removed"], "saved_folder": saved, "note": NOT_LOCAL_NOTE}
+                "chip_removed": verdict["chip_removed"], "removed": verdict["removed"], "saved_folder": saved,
+                "chips": section_doc.draft_chips(blocks, snapshot, current, section_doc.review_ids(doc["blocks"])), "note": NOT_LOCAL_NOTE}
 
     def fact_rows(run_id=None):
         """Fact rows from the saved snapshot of a run, or (no run) from the stability CSV and the specification store."""
@@ -370,6 +381,48 @@ def create_app(settings=None):
         else:
             out.update(kind="unknown")
         return out
+
+    def evidence_files():
+        """The CSV files the panel may show, by the id the fact store holds (never a path from the client)."""
+        from ectd_engine.specs import load as spec_load
+        from ectd_engine.stability import facts as SF
+        return {"finerenone_stability.csv": Path(cfg.csv_path or SF.DEFAULT_CSV), "lek_spec.csv": Path(cfg.spec_csv or spec_load.SPEC_CSV)}
+
+    def evidence_pdfs():
+        return cfg.evidence_pdfs if cfg.evidence_pdfs is not None else evidence.default_pdfs()
+
+    @app.get("/evidence/{fact_id:path}")
+    def get_evidence(fact_id: str, request: Request, run_id: Optional[str] = None):
+        """T-092: where one fact comes from: the exact CSV row (cells + the highlighted column) or the PDF page (+ box if one is stored). SOURCE_CHANGED (409) if the file changed."""
+        if set(request.query_params) - {"run_id"}:
+            raise HTTPException(400, "only run_id is accepted; a file or path can not be asked for")
+        if run_id is not None and not _SAFE_ID.match(run_id):
+            raise HTTPException(400, "run id has characters that are not allowed")
+        rows, column = fact_rows(run_id), None
+        row = rows.get(fact_id)
+        if row is None:                                    # a STAT fact: its source is the stability row it was picked from
+            picked = evidence.resolve_stat(fact_id, rows)
+            if picked is None:
+                raise HTTPException(404, f"no such fact: {fact_id}")
+            row, column = picked
+        try:
+            out = evidence.describe(fact_id, row, evidence_files(), evidence_pdfs(), rows.get, column)
+        except evidence.EvidenceError as e:
+            raise HTTPException(e.status, detail={"code": e.code, "message": e.message})
+        return {**out, "note": NOT_LOCAL_NOTE}
+
+    @app.get("/evidence-file/{file_id}")
+    def get_evidence_file(file_id: str):
+        """T-092: the bytes of one allowlisted source PDF (for the PDF viewer), only if its sha256 is still the recorded one."""
+        if not evidence.FILE_ID.match(file_id):
+            raise HTTPException(400, "not a file id")
+        found = evidence_pdfs().get(file_id)
+        if found is None or not Path(found[0]).is_file():
+            raise HTTPException(404, "no such source file")
+        data = Path(found[0]).read_bytes()
+        if hashlib.sha256(data).hexdigest() != found[1]:
+            raise HTTPException(409, detail={"code": evidence.SOURCE_CHANGED, "message": "the source PDF has changed since it was recorded (sha256 differs)"})
+        return Response(content=data, media_type="application/pdf")
 
     @app.get("/verdicts/{run_id}")
     def get_verdicts(run_id: str):

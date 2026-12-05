@@ -4,8 +4,10 @@ import StarterKit from "@tiptap/starter-kit";
 import { EditorContent, useEditor } from "@tiptap/react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { fetchSectionDoc, postDraftText } from "./api";
+import { NodeSelection } from "@tiptap/pm/state";
+import { EvidencePanel } from "./EvidencePanel";
 import { BlockKind, FactChip, STATE_COLOR, UntracedMarks, untracedKey } from "./FactChip";
-import type { ChipState, DocBlock, DraftBlock, DraftPart, DraftVerdict, SectionDoc } from "./types";
+import type { ChipState, DocBlock, DraftBlock, DraftPart, DraftVerdict, PanelChip, SectionDoc } from "./types";
 
 const STATES: ChipState[] = ["VERIFIED", "MISMATCH", "UNTRACED", "STALE", "HUMAN_REVIEW"];
 
@@ -96,6 +98,8 @@ function Workspace({ runId, doc, debounceMs = 350, onEditor }: Props & { doc: Se
   const [verdict, setVerdict] = useState<DraftVerdict | null>(null);
   const [outline, setOutline] = useState<{ level: number; text: string; pos: number }[]>([]);
   const [problem, setProblem] = useState<string | null>(null);
+  const [panel, setPanel] = useState<PanelChip | null>(null);
+  const [fixing, setFixing] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const seq = useRef(0);
   const editorRef = useRef<Editor | null>(null);
@@ -140,7 +144,46 @@ function Workspace({ runId, doc, debounceMs = 350, onEditor }: Props & { doc: Se
       if (timer.current) clearTimeout(timer.current);
       timer.current = setTimeout(() => check(ed), debounceMs);
     },
+    onSelectionUpdate: ({ editor: ed }) => {
+      // Clicking (or arrowing onto) a chip opens its source in the side panel. Any state can be opened; the panel only shows what the API says.
+      const sel = ed.state.selection;
+      if (sel instanceof NodeSelection && sel.node.type.name === "factChip") {
+        const a = sel.node.attrs;
+        setPanel({ factId: (a.factId as string | null) || null, label: a.label as string, value: a.value as string, unit: a.unit as string, state: a.state as ChipState, reason: a.reason as string });
+      }
+    },
   });
+
+  // "Use source value": save the same chips (fact ids only) as a NEW draft; the API reads every value from the fact store and answers with them.
+  const useSource = (factId: string) => {
+    if (!editor) return;
+    setFixing(true);
+    postDraftText(runId, toBlocks(editor), false)
+      .then((v) => {
+        setVerdict(v);
+        setProblem(null);
+        const answers = v.chips ?? [];
+        let index = 0;
+        const tr = editor.state.tr;
+        const shown: { chip: PanelChip | null } = { chip: null };
+        editor.state.doc.descendants((node, pos) => {
+          if (node.type.name !== "factChip" || !node.attrs.factId) return;
+          const c = answers[index++];
+          if (c && c.fact_id === factId && c.fact_id === node.attrs.factId) {
+            const attrs = { ...node.attrs, value: c.value, unit: c.unit, state: c.state, reason: c.reason };
+            tr.setNodeMarkup(pos, undefined, attrs);
+            shown.chip = { factId, label: node.attrs.label as string, value: c.value, unit: c.unit, state: c.state, reason: c.reason };
+          }
+        });
+        if (shown.chip) {
+          tr.setMeta("preventUpdate", true); // the saved answer stays on screen; the draft is already checked
+          editor.view.dispatch(tr);
+          setPanel(shown.chip);
+        }
+      })
+      .catch((e: unknown) => setProblem(e instanceof Error ? e.message : String(e)))
+      .finally(() => setFixing(false));
+  };
 
   useEffect(() => {
     if (!editor) return;
@@ -167,7 +210,7 @@ function Workspace({ runId, doc, debounceMs = 350, onEditor }: Props & { doc: Se
   };
 
   return (
-    <div className="workspace">
+    <div className={panel ? "workspace with-panel" : "workspace"}>
       <aside className="side" aria-label="Outline and checklist">
         <section aria-label="Outline">
           <h3>Outline</h3>
@@ -236,6 +279,7 @@ function Workspace({ runId, doc, debounceMs = 350, onEditor }: Props & { doc: Se
       <article className="canvas" aria-label="Section canvas">
         <EditorContent editor={editor} />
       </article>
+      <EvidencePanel runId={runId} chip={panel} onClose={() => setPanel(null)} onUseSource={useSource} busy={fixing} />
     </div>
   );
 }

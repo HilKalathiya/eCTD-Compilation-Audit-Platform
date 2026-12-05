@@ -1,0 +1,209 @@
+"""Tests for T-092: GET /evidence/{fact_id} shows the exact CSV row or PDF page of a fact, refuses a changed source or any path, and every chip of the latest real run opens a source."""
+import hashlib
+import json
+import re
+import unittest
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from ectd_engine.api import evidence, section_doc
+from ectd_engine.api.app import Settings, create_app
+from tests.test_api import ApiBase
+
+REPO = Path(__file__).resolve().parent.parent
+HEAD = "condition,month,attribute,value,unit,limit,source\n"
+ROWS = ["25C/60%RH,36,assay,98.5,%,,FDA ChemR 215341 p.5\n", "25C/60%RH,36,expiry_period_proposed,36,months,,FDA ChemR 215341 p.5\n",
+        "25C/60%RH,36,dissolution,96.00,% dissolved,NLT 80,DEMO p.5\n", "25C/60%RH,24,dissolution,91.00,% dissolved,NLT 80,DEMO p.5\n"]
+FID_L, FID_S = "M23-SPEC-LEK-dissolution_av", "M23-STAT|25C/60%RH|dissolution|min"
+FID_A, FID_B, FID_D = "M23-P8|25C/60%RH|assay|36", "M23-P8|25C/60%RH|expiry_period_proposed|36", "M23-P8|25C/60%RH|storage_low|36"
+
+
+def tiny_pdf():
+    """A one-page PDF made by hand (bytes only), so no real PDF is ever opened."""
+    objs = ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>", "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>"]
+    out, offsets = b"%PDF-1.4\n", []
+    for i, body in enumerate(objs, start=1):
+        offsets.append(len(out))
+        out += f"{i} 0 obj\n{body}\nendobj\n".encode("ascii")
+    xref = len(out)
+    out += f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode("ascii") + b"".join(f"{o:010d} 00000 n \n".encode("ascii") for o in offsets)
+    return out + f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode("ascii")
+
+
+def check_opens_source(test, client, fact_id, run_id=None):
+    """The check used for every chip: the source opens, and for a CSV row the highlighted cell holds the value of the fact. Raises AssertionError if not."""
+    r = client.get(f"/evidence/{fact_id}" + (f"?run_id={run_id}" if run_id else ""))
+    test.assertEqual(r.status_code, 200, f"{fact_id}: {r.text[:200]}")
+    j = r.json()
+    test.assertIn(j["kind"], ("csv_row", "pdf"), f"{fact_id}: {j}")
+    if j["kind"] == "csv_row":
+        test.assertEqual(j["cells"][int(j["highlight_index"])], j["cell_text"])
+        if j["highlight"] in ("value", "limit"):
+            test.assertEqual(j["cell_equals_fact"], "true", f"{fact_id}: the cell {j['cell_text']!r} is not the fact's value")
+    else:
+        test.assertTrue(j["page"].isdigit())
+    return j
+
+
+class EvidenceBase(ApiBase):
+    def setUp(self):
+        super().setUp()
+        self.src = self.tmp / "stab.csv"
+        self.src.write_text(HEAD + "".join(ROWS), encoding="utf-8", newline="\n")
+        self.pdf = self.tmp / "t.pdf"
+        self.pdf.write_bytes(tiny_pdf())
+        self.pdf_sha = hashlib.sha256(self.pdf.read_bytes()).hexdigest()
+        self.settings.csv_path = self.src
+        self.settings.evidence_pdfs = {"TESTPDF": (self.pdf, self.pdf_sha)}
+        self.client = TestClient(create_app(self.settings))
+        self.write_snapshot()
+
+    def write_snapshot(self, **over):
+        version = "sha256:" + hashlib.sha256(self.src.read_bytes()).hexdigest()[:12]
+        base = {"doc_id": "finerenone_stability.csv", "doc_version": version}
+        facts = {
+            FID_A: {**base, "fact_id": FID_A, "value_text": "98.5", "unit": "%", "locator": "row=2", "page": "5"},
+            FID_B: {**base, "fact_id": FID_B, "value_text": "36", "unit": "months", "locator": "row=3", "page": "5"},
+            FID_D: {**base, "fact_id": FID_D, "value_text": "25", "unit": "C", "locator": "typed=page=5", "page": "5", "derived": "yes"},
+            "PDFF": {"fact_id": "PDFF", "value_text": "0.15", "unit": "%", "doc_id": "TESTPDF", "doc_version": "Step 4 2006-06-02", "locator": "typed=page=1", "page": "1"},
+            "PDFB": {"fact_id": "PDFB", "value_text": "0.15", "unit": "%", "doc_id": "TESTPDF", "doc_version": "x", "locator": "typed=page=1", "bbox": "10,20,30.5,40"},
+            FID_L: {**base, "fact_id": FID_L, "value_text": "80", "unit": "% dissolved", "locator": "row=4", "family": "spec", "basis": "csv limit column", "limit_kind": "NLT"},
+            "D36": {**base, "fact_id": "D36", "value_text": "96.00", "unit": "% dissolved", "locator": "row=4", "family": "stability", "kind": "demo", "condition": "25C/60%RH", "attribute": "dissolution"},
+            "D24": {**base, "fact_id": "D24", "value_text": "91.00", "unit": "% dissolved", "locator": "row=5", "family": "stability", "kind": "demo", "condition": "25C/60%RH", "attribute": "dissolution"},
+            "NOSRC": {"fact_id": "NOSRC", "value_text": "1", "unit": "", "doc_id": "elsewhere.docx", "doc_version": "v", "locator": "para=1"},
+        }
+        for k, v in over.items():
+            facts[k] = {**facts[k], **v}
+        self.snap.write_text(json.dumps(facts), encoding="utf-8")
+
+    def get(self, fact_id, run=True):
+        return self.client.get(f"/evidence/{fact_id}" + (f"?run_id={self.run_id}" if run else ""))
+
+
+class CsvSource(EvidenceBase):
+    def test_a_csv_fact_shows_its_exact_row_with_the_value_cell_highlighted(self):
+        j = check_opens_source(self, self.client, FID_A, self.run_id)
+        self.assertEqual((j["kind"], j["row"], j["highlight"], j["cell_text"]), ("csv_row", "2", "value", "98.5"))
+        self.assertEqual(j["header"], HEAD.strip().split(","))
+        self.assertEqual(j["cells"][:4], ["25C/60%RH", "36", "assay", "98.5"])
+        self.assertEqual(j["highlight_index"], "3")
+
+    def test_a_derived_fact_shows_the_row_it_was_read_from_and_marks_the_condition(self):
+        j = check_opens_source(self, self.client, FID_D, self.run_id)
+        self.assertEqual((j["row"], j["highlight"], j["derived_from"]), ("3", "condition", FID_B))
+
+    def test_a_limit_read_from_the_limit_column_highlights_that_column(self):
+        j = check_opens_source(self, self.client, FID_L, self.run_id)
+        self.assertEqual((j["highlight"], j["cell_text"], j["cell_equals_fact"]), ("limit", "NLT 80", "true"))
+        self.write_snapshot(**{FID_L: {"value_text": "85"}})                               # planted: the fact says 85, the cell says 80
+        with self.assertRaises(AssertionError):
+            check_opens_source(self, self.client, FID_L, self.run_id)
+
+    def test_a_stat_fact_shows_the_row_it_was_picked_from(self):
+        j = check_opens_source(self, self.client, FID_S, self.run_id)
+        self.assertEqual((j["row"], j["cell_text"], j["derived_from"]), ("5", "91.00", "D24"))
+        self.assertEqual(check_opens_source(self, self.client, FID_S.replace("min", "max"), self.run_id)["row"], "4")
+        self.assertEqual(self.get("M23-STAT|25C/60%RH|nothing|max").status_code, 404)
+
+    def test_planted_wrong_row_number_makes_the_check_fail(self):
+        """The same check that every chip passes must fire when a fact points at the wrong row."""
+        self.write_snapshot(**{FID_A: {"locator": "row=3"}})
+        with self.assertRaises(AssertionError):
+            check_opens_source(self, self.client, FID_A, self.run_id)
+        self.write_snapshot(**{FID_A: {"locator": "row=9"}})
+        self.assertEqual(self.get(FID_A).status_code, 404)
+
+    def test_a_source_file_edited_after_the_run_is_source_changed(self):
+        self.assertEqual(self.get(FID_A).status_code, 200)
+        self.src.write_text(HEAD + ROWS[0].replace("98.5", "97.0") + ROWS[1], encoding="utf-8", newline="\n")
+        r = self.get(FID_A)
+        self.assertEqual(r.status_code, 409)
+        self.assertEqual(r.json()["detail"]["code"], "SOURCE_CHANGED")
+        self.assertNotIn("97.0", r.text)
+
+    def test_a_fact_without_a_file_row_says_so_and_an_unknown_fact_is_404(self):
+        j = self.get("NOSRC").json()
+        self.assertEqual(j["kind"], "none")
+        self.assertEqual(self.get("no-such-fact").status_code, 404)
+
+    def test_every_value_is_a_string_or_null(self):
+        def ok(o):
+            if isinstance(o, dict):
+                return all(ok(v) for v in o.values())
+            if isinstance(o, list):
+                return all(ok(v) for v in o)
+            return o is None or isinstance(o, str)
+        for fid in (FID_A, FID_D, "PDFB", "NOSRC"):
+            self.assertTrue(ok(self.get(fid).json()), fid)
+
+
+class PdfSource(EvidenceBase):
+    def test_a_pdf_fact_gives_file_id_and_page_and_no_invented_box(self):
+        j = self.get("PDFF").json()
+        self.assertEqual((j["kind"], j["file_id"], j["page"], j["box"]), ("pdf", "TESTPDF", "1", None))
+
+    def test_a_stored_box_is_returned_and_a_bad_one_is_ignored(self):
+        self.assertEqual(self.get("PDFB").json()["box"], {"x0": "10", "y0": "20", "x1": "30.5", "y1": "40"})
+        for bad in ("1,2,3", "a,b,c,d", "", "1,2,3,nan"):
+            self.assertIsNone(evidence.parse_box(bad), bad)
+
+    def test_the_pdf_is_served_by_id_and_a_changed_pdf_is_source_changed(self):
+        r = self.client.get("/evidence-file/TESTPDF")
+        self.assertEqual((r.status_code, r.headers["content-type"]), (200, "application/pdf"))
+        self.assertEqual(r.content, self.pdf.read_bytes())
+        self.pdf.write_bytes(self.pdf.read_bytes() + b"% edited\n")
+        for r in (self.client.get("/evidence-file/TESTPDF"), self.get("PDFF")):
+            self.assertEqual(r.status_code, 409)
+            self.assertEqual(r.json()["detail"]["code"], "SOURCE_CHANGED")
+
+    def test_an_id_not_on_the_list_is_404(self):
+        self.assertEqual(self.client.get("/evidence-file/OTHER").status_code, 404)
+
+
+class NoPathsFromTheClient(EvidenceBase):
+    def test_a_path_in_the_request_is_400(self):
+        secret = str(self.src).replace("\\", "/")
+        for url in (f"/evidence/{FID_A}?path={secret}", f"/evidence/{FID_A}?file=..", f"/evidence/{FID_A}?run_id={self.run_id}&csv_path=x",
+                    f"/evidence/{FID_A}?run_id=..%5C..%5Cx", "/evidence-file/..%5Cwin.ini", "/evidence-file/C:", "/evidence-file/a.pdf", "/evidence-file/TEST%20PDF"):
+            r = self.client.get(url)
+            self.assertEqual(r.status_code, 400, url)
+            self.assertNotIn(secret, r.text)
+
+    def test_nothing_outside_the_allowlist_is_ever_opened(self):
+        outside = self.tmp / "secret.pdf"
+        outside.write_bytes(tiny_pdf())
+        self.write_snapshot(PDFF={"doc_id": str(outside), "locator": "typed=page=1"})
+        self.assertEqual(self.get("PDFF").json()["kind"], "none")
+        self.write_snapshot(**{FID_A: {"doc_id": "..\\..\\stab.csv"}})
+        self.assertEqual(self.get(FID_A).json()["kind"], "none")
+
+
+class EveryChipOpens(unittest.TestCase):
+    def latest_run(self):
+        runs = [p for p in (REPO / "evidence").glob("T-*/*/draft/render_*") if (p / "M23.html").is_file() and (p.parent / "graph_snapshot.json").is_file()]
+        key = lambda p: [int(x) for x in re.findall(r"\d+", p.parts[-4])] + [int(x) for x in re.findall(r"\d+", p.parts[-3])]
+        return max(runs, key=key)
+
+    def test_every_chip_of_the_latest_real_run_opens_its_source(self):
+        render = self.latest_run()
+        ids = sorted({p[1] for b in section_doc.read_blocks(render / "M23.html") for p in b["pieces"] if p[0] == "chip" and p[1]})
+        self.assertGreater(len(ids), 10, "the real run should have many chips")
+        run_id = json.loads((render.parent.parent / "demo_result.json").read_text(encoding="utf-8"))["ledger_run_id"]
+        client = TestClient(create_app(Settings()))            # the real ledger table and the real files: the run's own saved facts are used
+        failures = []
+        for fid in ids:
+            try:
+                check_opens_source(self, client, fid, run_id)
+            except AssertionError as e:
+                failures.append(f"{fid}: {str(e)[:160]}")
+        print(f"\nevery chip opens its source {len(ids) - len(failures)}/{len(ids)} (run folder {render.relative_to(REPO).parts[1]})")
+        self.assertEqual(failures, [], f"{len(failures)} chip(s) did not open a source")
+
+    def test_an_untraced_chip_has_no_source_to_ask_for(self):
+        client = TestClient(create_app(Settings()))
+        self.assertEqual(client.get("/evidence/").status_code, 404)
+
+
+if __name__ == "__main__":
+    unittest.main()

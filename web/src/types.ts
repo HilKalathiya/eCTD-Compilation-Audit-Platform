@@ -67,7 +67,66 @@ export interface DraftVerdict {
   chip_removed: boolean;
   removed: string[];
   saved_folder: string | null;
+  chips?: DraftChip[]; // the chips of the draft in order, values read from the run's fact store by the API
   note: string;
+}
+
+/** A chip of a saved draft: the VALUE comes from the API (read from the fact store); the page never sends one. */
+export interface DraftChip {
+  fact_id: string;
+  value: string;
+  unit: string;
+  state: ChipState;
+  reason: string;
+}
+
+// ---- the evidence panel (GET /evidence/{fact_id}) ----
+export interface EvidenceCsv {
+  kind: "csv_row";
+  fact_id: string;
+  file: string;
+  row: string;
+  header: string[];
+  cells: string[];
+  highlight: string; // the column name
+  highlight_index: string;
+  cell_text: string;
+  cell_equals_fact: "true" | "false" | null;
+  derived_from: string | null;
+}
+
+export interface PdfBox {
+  x0: string;
+  y0: string;
+  x1: string;
+  y1: string;
+}
+
+export interface EvidencePdf {
+  kind: "pdf";
+  fact_id: string;
+  file: string;
+  file_id: string;
+  page: string;
+  box: PdfBox | null; // null = no box is stored, never guessed
+}
+
+export interface EvidenceNone {
+  kind: "none";
+  fact_id: string;
+  reason: string;
+}
+
+export type Evidence = EvidenceCsv | EvidencePdf | EvidenceNone;
+
+/** The chip the panel is showing (what the editor knows of it). */
+export interface PanelChip {
+  factId: string | null;
+  label: string;
+  value: string;
+  unit: string;
+  state: ChipState;
+  reason: string;
 }
 
 export interface DossierResponse {

@@ -349,6 +349,60 @@ class DraftText(SectionBase):
         self.assertEqual(section_doc.check_draft([F1], [{"id": "a", "type": "paragraph", "parts": parts((F1,), (F1,))}])["problems"][0]["code"], "CHIP_DUPLICATED")
 
 
+class FixAndFoldIns(SectionBase):
+    """T-092: the one-click fix (same chip list, fact ids only, saved as a NEW draft, values read from the store) and the two fold-ins."""
+
+    def setUp(self):
+        super().setUp()
+        self.put()
+
+    def post_raw(self, raw, run_id=None):
+        return self.client.post(f"/sections/{run_id or self.run_id}/draft-text", content=raw, headers={"Content-Type": "application/json"})
+
+    def test_fix_click_saves_a_new_draft_where_the_mismatch_chip_is_verified(self):
+        self.put(HTML.replace(f'data-src="{F1}">36', f'data-src="{F1}">35'), trace=[("html", "35", F1, "MATCH")] + TRACE_OK[1:])
+        self.assertEqual(self.states(), ["MISMATCH", "VERIFIED", "VERIFIED"])             # the run shows 35, the store holds 36
+        sent = {"blocks": GOOD, "dry_run": False}                                          # the click sends the same chips: fact ids only
+        for b in sent["blocks"]:
+            for p in b["parts"]:
+                self.assertEqual(set(p), {"t", "text"} if p["t"] == "text" else {"t", "fact_id"})
+        j = self.client.post(f"/sections/{self.run_id}/draft-text", json=sent).json()
+        self.assertEqual([(c["fact_id"], c["value"], c["state"]) for c in j["chips"]], [(F1, "36", "VERIFIED"), (F2, "20", "VERIFIED"), (F3, "25", "VERIFIED")])
+        folder = self.tmp / j["saved_folder"]
+        text = (folder / "draft_text.txt").read_text(encoding="utf-8")
+        self.assertIn(f"[[{F1}]]", text)
+        self.assertNotIn("35", text)                                                       # the wrong value is nowhere in the new draft
+        self.assertEqual(section_doc.fill_values(text, json.loads(self.snap.read_text(encoding="utf-8"))).count("36"), 1)
+
+    def test_fix_chip_state_can_fail(self):
+        """Planted: an unknown fact, a changed store and a review block must not come out VERIFIED."""
+        snap = FACTS
+        blocks = [{"id": "a", "type": "paragraph", "parts": parts((F1,), (F2,), ("nope",))}]
+        got = {c["fact_id"]: c["state"] for c in section_doc.draft_chips(blocks, snap, {**FACTS, F1: fact(F1, "24", "months")}, {F2})}
+        self.assertEqual(got, {F1: "STALE", F2: "HUMAN_REVIEW", "nope": "MISMATCH"})
+        self.assertEqual([c["state"] for c in section_doc.draft_chips(blocks[:1], snap, None, set())][:2], ["VERIFIED", "VERIFIED"])
+
+    def test_typed_chip_token_is_400(self):
+        for text in ("see [[SECRETWORD]] here", "SECRETWORD ]]", "[["):
+            r = self.client.post(f"/sections/{self.run_id}/draft-text", json={"blocks": [{"id": "a", "type": "paragraph", "parts": [{"t": "text", "text": text}]}]})
+            self.assertEqual(r.status_code, 400, text)
+            self.assertIn("TOKEN_IN_TEXT", r.text)
+            self.assertNotIn("SECRETWORD", r.text)                                       # the input is never echoed
+        r = self.client.post(f"/sections/{self.run_id}/draft-text", json={"blocks": [{"id": "a", "type": "paragraph", "parts": [{"t": "chip", "fact_id": "a]]b"}]}]})
+        self.assertEqual(r.status_code, 400)
+        self.assertFalse((self.tmp / "drafts").exists())
+        ok = self.client.post(f"/sections/{self.run_id}/draft-text", json={"blocks": GOOD, "dry_run": True})
+        self.assertEqual(ok.status_code, 200)                                              # normal text and chips are still fine
+
+    def test_too_deep_json_is_400_never_500(self):
+        for raw in (b"[" * 100000, b'{"a":' * 30000 + b"1", b'{"blocks": [' + b"[" * 100000):
+            r = self.post_raw(raw)
+            self.assertEqual(r.status_code, 400, r.text[:100])
+        r = self.post_raw(b'{"blocks": ' + b"[" * 3000 + b"]" * 3000 + b"}")
+        self.assertIn(r.status_code, (400, 422))
+        self.assertFalse((self.tmp / "drafts").exists())
+
+
 class Unmapped(DossierBase):
     def test_unknown_docx_stem_is_unmapped_and_blocked_never_2_3(self):
         rid = self.another_run(stem="ZZ99")

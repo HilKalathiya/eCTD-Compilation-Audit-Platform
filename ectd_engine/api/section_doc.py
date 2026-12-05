@@ -44,6 +44,10 @@ def precheck_draft(data):
                 raise DraftError(400, "a part has a field that is not allowed: a chip carries fact_id only, a text part carries text only")
             if kind == "chip" and not (isinstance(p.get("fact_id"), str) and p["fact_id"]):
                 raise DraftError(400, "a chip needs a fact_id (a number without one must be sent as text)")
+            for field in ("text", "fact_id"):                          # T-092: the saved file marks a chip as [[fact_id]], so typed text may never hold that mark
+                v = p.get(field)
+                if isinstance(v, str) and ("[[" in v or "]]" in v):
+                    raise DraftError(400, "TOKEN_IN_TEXT: the characters [[ and ]] are reserved for fact chips and cannot be typed")
 
 
 # ---------- reading the saved HTML ----------
@@ -255,6 +259,40 @@ def fill_values(text, snapshot):
         g = X._graph_fact(snapshot, m.group(1))
         return m.group(0) if g is None else g[0]
     return re.sub(r"\[\[([^\[\]]+)\]\]", one, text)
+
+
+def review_ids(doc_blocks):
+    """Fact ids that sit in a HUMAN REVIEW block of the run's document."""
+    return {c["fact_id"] for b in doc_blocks if b["human_review"] for c in b["content"] if c["type"] == "chip" and c["fact_id"]}
+
+
+def draft_chips(blocks, snapshot, current, review):
+    """The chips of an edited draft in order, with the value READ FROM THE RUN'S FACT STORE (the page never sends one): [{fact_id, value, unit, state, reason}].
+    A chip is a pointer, so its value equals the store by construction. State: MISMATCH = not a fact of this run; STALE = the store of NOW holds another value;
+    HUMAN_REVIEW = the chip sits in the review route (never hidden by VERIFIED); else VERIFIED."""
+    out = []
+    for b in blocks:
+        for p in b["parts"]:
+            if p["t"] != "chip":
+                continue
+            fid = p["fact_id"]
+            g = X._graph_fact(snapshot, fid)
+            if g is None:
+                out.append({"fact_id": fid, "value": "", "unit": "", "state": MISMATCH, "reason": "the fact id is not in the fact store of this run"})
+                continue
+            value, unit, _ = g
+            try:
+                now = X._graph_fact(current, fid) if current else None
+            except (KeyError, TypeError, ValueError):
+                now = None
+            if now is not None and now[0] != value:
+                state, reason = STALE, f"the fact store now holds {now[0]}; the run used {value}"
+            elif fid in review:
+                state, reason = HUMAN_REVIEW, "this number sits in the human review route"
+            else:
+                state, reason = VERIFIED, "the value is read from the fact store of the run"
+            out.append({"fact_id": fid, "value": value, "unit": unit, "state": state, "reason": reason})
+    return out
 
 
 def check_draft(original_ids, blocks):

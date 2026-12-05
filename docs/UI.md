@@ -1,6 +1,6 @@
 # Dossier view (T-089, C4.5)
 
-**Local demo, not a validated system.** One web page that shows the dossier as a tree. It uses only `GET /dossier` of the local API (docs/API.md). Section editing is described below (T-090); there is no evidence panel yet (C4.7).
+**Local demo, not a validated system.** One web page that shows the dossier as a tree. It uses only `GET /dossier` of the local API (docs/API.md). Section editing is described below (T-090) and the evidence panel (T-092, C4.7).
 
 ## In plain words
 Each row is a Module, a section (2.3, 3.2.P.5 ...) or the newest run of a section. Each row shows:
@@ -49,6 +49,17 @@ Order when several apply: UNTRACED, MISMATCH, STALE, HUMAN_REVIEW, VERIFIED. The
 **Guard.** `npm run test|build|dev|lint` is allowed only while `web/package.json` scripts equal the strings pinned in `tools/bash_guard.py` (`NPM_SCRIPT_PINS`). Changing a script needs a task card that changes the pin. Since T-091 `npm ci` and every `npm run X` are also refused unless `scripts` holds ONLY those 4 names (any `pre*`/`post*`/`install`/`prepare`/other script is refused) and `package.json` has no `allowScripts` or `overrides` key; `npm ci` also needs all 4 values pinned.
 
 CORS now also allows `POST` with `Content-Type`, still only from the two dev origins.
+
+## Evidence panel (T-092, C4.7)
+Click a chip (or arrow onto it): a side panel opens with where the number comes from. Every chip state can be opened. Calls: `GET /evidence/{fact_id}?run_id=` and `GET /evidence-file/{pdf id}` (local only, GET).
+- **CSV source:** the file name, the row number and the exact row as a one-row table; the cell the number was read from is highlighted (yellow). Column: `value`; `limit` for a limit read from the limit column (the cell `NMT 0.50` equals the fact `0.50`; only the limit-kind word is ignored); `condition` for a temperature read from the condition text (`20-25C CRT` -> 20 and 25, the row of `expiry_period_proposed` is shown); a lowest/highest result (`M23-STAT|...|min`) shows the stability row it was picked from. The API also says whether the highlighted cell equals the fact's value (`cell_equals_fact`, exact Decimal comparison); the tests fail when it does not.
+- **PDF source:** PDF.js (`pdfjs-dist` 5.4.149, exact pin; the worker file is bundled by Vite, no CDN, no network address) draws the page and, if the fact stores a box (`bbox` = `x0,y0,x1,y1` in PDF points, top-left origin), a red frame. No box stored today: the API says `"box": null` and the panel says "page only, no box stored". A box is never guessed.
+- **No source:** a chip without a fact id (UNTRACED) shows "No source"; so does a fact whose file is not on the list (`kind: none`).
+- **Files are chosen by id, never by path.** CSVs: `finerenone_stability.csv`, `lek_spec.csv`. PDFs: the ids of `ectd_engine.knowledge.chunk.DOCS` (`Q3B_R2` ...). A query other than `run_id`, a `run_id` or file id with other characters, = 400. Nothing outside the list can be opened.
+- **SOURCE_CHANGED (409):** a CSV is checked against the sha256 in the fact's `doc_version`; a PDF against the sha256 in `data/public/SOURCES.md`. A changed file is refused, for the evidence and for the PDF bytes, and the panel says "Source changed".
+- **One-click fix:** on a MISMATCH chip the panel offers **Use source value**. It sends the same `draft-text` request as "Save as new draft" (chips = fact ids only, `dry_run` false). The API saves a NEW draft and answers `chips`: for each chip the value READ FROM THE RUN'S FACT STORE and a state (MISMATCH if the fact is not in the run, STALE if the store of now differs, HUMAN_REVIEW in the review route, else VERIFIED). The page puts the API's value into the chip. No value ever travels from the browser. A fixed chip is VERIFIED because the draft holds `[[fact_id]]` only and its value comes from the store; the cross-check is not run again on a draft.
+- **Typed `[[` or `]]`** in a text part = 400 `TOKEN_IN_TEXT` (the saved file marks chips with them). A body that is nested too deeply (`RecursionError`) = 400, never 500.
+- Not in this task: signing, the ledger (a draft is never written to it).
 
 ## Start it
 ```
