@@ -1,0 +1,47 @@
+{
+  "dossier": [
+    {
+      "id": "M2", "label": "Module 2 Common technical document summaries", "kind": "module", "status": "NEEDS_REVIEW",
+      "proof_score": "66/66", "proof_percent": "100.0%", "checks": "11/11", "owner": null, "blockers": [], "run_id": null,
+      "children": [
+        {
+          "id": "2.3", "label": "2.3 Quality overall summary", "kind": "section", "status": "NEEDS_REVIEW",
+          "proof_score": "66/66", "proof_percent": "100.0%", "checks": "11/11", "owner": "unassigned", "blockers": [], "run_id": "run-aaaa",
+          "children": [
+            {
+              "id": "run-aaaa", "label": "run-aaaa", "kind": "run", "status": "NEEDS_REVIEW",
+              "proof_score": "66/66", "proof_percent": "100.0%", "checks": "11/11", "owner": "unassigned", "blockers": [], "run_id": "run-aaaa", "children": []
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "M3", "label": "Module 3 Quality", "kind": "module", "status": "BLOCKED",
+      "proof_score": "67/68", "proof_percent": "98.5%", "checks": "21/22", "owner": null, "blockers": ["UNTRACED_NUMBERS"],
+      "children": [
+        {
+          "id": "3.2.P.8.3", "label": "3.2.P.8.3 Stability data", "kind": "section", "status": "APPROVED",
+          "proof_score": "2/2", "proof_percent": "100.0%", "checks": "11/11", "owner": "Alice Example", "blockers": [], "run_id": "run-cccc",
+          "children": [
+            {
+              "id": "run-cccc", "label": "run-cccc", "kind": "run", "status": "APPROVED",
+              "proof_score": "2/2", "proof_percent": "100.0%", "checks": "11/11", "owner": "Alice Example", "blockers": [], "run_id": "run-cccc", "children": []
+            }
+          ]
+        },
+        {
+          "id": "3.2.P.5", "label": "3.2.P.5 Control of drug product", "kind": "section", "status": "BLOCKED",
+          "proof_score": "65/66", "proof_percent": "98.5%", "checks": "10/11", "owner": "unassigned", "blockers": ["UNTRACED_NUMBERS"], "run_id": "run-bbbb",
+          "children": [
+            {
+              "id": "run-bbbb", "label": "run-bbbb", "kind": "run", "status": "BLOCKED",
+              "proof_score": "65/66", "proof_percent": "98.5%", "checks": "10/11", "owner": "unassigned", "blockers": ["UNTRACED_NUMBERS"], "run_id": "run-bbbb", "children": []
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "note": "local demo, not a validated Part 11 system"
+}

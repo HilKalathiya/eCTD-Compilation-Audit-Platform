@@ -4,6 +4,7 @@ Claude Code runs this before every Bash / PowerShell call (see .claude/settings.
 The command is cut into segments (&& || ; | ( ) newline). EVERY segment's program must be on the allowlist or the whole call is refused (exit 2, one line on stderr).
 Allowed: git status/log/diff/show/ls-files/rev-parse/add/commit/push/fetch/branch(list), python/py <file.py> or -m <allowlisted module>, grep/rg/cat/head/tail/wc/ls/dir/pwd/cd/echo/printf/
 sort/uniq/find (no -delete/-exec), docker ps/compose ps|up, ollama list|ps, pip list|show, where/which, read-only sed, a few harmless filters (cut, tr, diff ...).
+T-089: node -v and npm -v; `npm ci` and `npm run test|build|dev|lint` only for web/ (cwd is web/ or --prefix web). npm install <pkg>, npx, node -e/-p, node x.js, other npm commands are refused.
 python -c and python - (code from stdin) are ALWAYS refused: python can write files in too many ways to check its code. python -m only runs pytest, unittest, pip (list/show),
 ectd_engine, writer_test, tools (and their submodules).
 Writers (cp mv rm touch mkdir dd tee sed -i, Set-Content ...) run ONLY when every target is in the temp allowlist (/tmp, $TMP/$TEMP, the Claude scratchpad, /dev/null)
@@ -669,6 +670,41 @@ def unittest_reason(args):
     return None
 
 
+NPM_SCRIPTS = ("test", "build", "dev", "lint")      # T-089: `npm run <one of these>`
+
+
+def npm_reason(args, ctx):
+    """T-089: npm only as `npm ci` or `npm run test|build|dev|lint`, and only for the web/ folder (cwd is web/, or --prefix web).
+    No other option, no extra arguments after the script name, no `npm install <pkg>`, no `npm exec`/`npx`."""
+    prefix, words, k = None, [], 0
+    while k < len(args):
+        a = args[k]
+        if a == "--prefix":
+            if k + 1 >= len(args):
+                return "npm --prefix needs a folder"
+            prefix, k = args[k + 1], k + 2
+        elif a.startswith("--prefix="):
+            prefix, k = a[len("--prefix="):], k + 1
+        elif a.startswith("-"):
+            return f"npm option {a} is not allowed (only --prefix web)"
+        else:
+            words.append(a)
+            k += 1
+    base = _norm(ctx.cwd).lower().rstrip("/")
+    if prefix is None:
+        target = base
+    else:
+        p = _norm(prefix)
+        target = p if re.match(r"^([A-Za-z]:/|/)", p) else base + "/" + p
+    if posixpath.normpath(target).lower() != _norm(ROOT).lower().rstrip("/") + "/web":
+        return "npm runs only inside web/ (use: npm --prefix web ...)"
+    if words == ["ci"]:
+        return None
+    if len(words) == 2 and words[0] == "run" and words[1] in NPM_SCRIPTS:
+        return None
+    return "npm: only `npm ci` and `npm run test|build|dev|lint` are allowed"
+
+
 def python_reason(args, ctx, bodies, depth, ps):
     if args and args[0] in ("--version", "-V"):
         return None
@@ -826,6 +862,10 @@ def check_program(name, args, ctx, bodies, depth, ps):
         return None if sub in ("ps", "up") else f"docker compose {sub} is not on the allowed list"
     if name == "ollama":
         return None if args and args[0] in ("list", "ps") else "ollama: only list and ps are allowed"
+    if name == "node":
+        return None if args in (["-v"], ["--version"]) else "node: only -v / --version is allowed"
+    if name == "npm":
+        return None if args in (["-v"], ["--version"]) else npm_reason(args, ctx)
     if name in ("pip", "pip3"):
         return None if args and args[0] in ("list", "show") else "pip: only list and show are allowed"
     if name in ("powershell", "pwsh"):

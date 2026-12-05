@@ -700,5 +700,61 @@ class TestArgumentAllowlist(unittest.TestCase):
         self.assertIsNone(G.check_command("python -m pytest tests/test_a.py -q", ROOT, ps=True))
 
 
+# T-089: npm only as `npm ci` / `npm run test|build|dev|lint`, only for web/
+NPM_BLOCKED = [
+    "npm install", "npm install left-pad", "npm i react", "npm --prefix web install left-pad", "npm --prefix web ci left-pad",
+    "npm uninstall react", "npm update", "npm publish", "npm exec -- vite", "npm x vite", "npm init", "npm config set registry http://x",
+    "npm run", "npm --prefix web run", "npm --prefix web run test -- --config /tmp/evil.js", "npm --prefix web run test extra",
+    "npm --prefix web run preview", "npm --prefix web run postinstall", "npm --prefix web run test:watch", "npm --prefix web run evil",
+    "npm --prefix web run test && npm install x", "npm --prefix web ci --ignore-scripts=false", "npm --prefix web ci --registry http://x",
+    "npm --prefix web run test --script-shell /bin/sh", "npm run build", "npm ci", "npm --prefix . ci", "npm --prefix .. ci",
+    "npm --prefix tools ci", "npm --prefix web/.. ci", "npm --prefix /tmp ci", "npm --prefix web2 ci", "npm --prefix",
+    "npm -g install x", "npm -v extra", "npm --version x",
+    "npx vite", "npx --prefix web vite", "npx tsc", "node -e \"1\"", "node -p \"1\"", "node --eval 1", "node x.js", "node web/x.js",
+    "node -v x", "node", "node -", "node --print 1",
+    "cd web && npm install x", "cd web && npm ci",
+]
+NPM_ALLOWED = [
+    "node -v", "node --version", "npm -v", "npm --version",
+    "npm --prefix web ci", "npm --prefix web run test", "npm --prefix web run build", "npm --prefix web run dev", "npm --prefix web run lint",
+    "npm --prefix ./web ci", "npm --prefix web/ run test", "npm --prefix=web run build", "npm ci --prefix web", "npm run test --prefix web",
+    "npm --prefix web run test && npm --prefix web run build", "node -v && npm -v",
+]
+
+
+class NpmRules(unittest.TestCase):
+    def test_enough_cases(self):
+        self.assertGreaterEqual(len(NPM_BLOCKED), 30)
+        self.assertGreaterEqual(len(NPM_ALLOWED), 12)
+
+    def test_planted_unsafe_npm_and_node_calls_are_refused(self):
+        for cmd in NPM_BLOCKED:
+            with self.subTest(cmd=cmd):
+                self.assertTrue(run_check(cmd), f"NOT blocked: {cmd!r}")
+
+    def test_allowed_npm_calls_pass(self):
+        for cmd in NPM_ALLOWED:
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(run_check(cmd), f"falsely blocked: {cmd!r} -> {run_check(cmd)}")
+
+    def test_cwd_web_is_enough_but_only_web(self):
+        self.assertIsNone(G.check_command("npm ci", ROOT / "web"))
+        self.assertIsNone(G.check_command("npm run test", str(ROOT / "web")))
+        self.assertTrue(G.check_command("npm run test", ROOT))
+        self.assertTrue(G.check_command("npm run test", ROOT / "tools"))
+        self.assertTrue(G.check_command("npm install x", ROOT / "web"))
+        self.assertTrue(G.check_command("npm --prefix .. ci", ROOT / "web"))
+
+    def test_the_same_rules_apply_through_the_powershell_tool(self):
+        self.assertIsNone(G.check_command("npm --prefix web run test", ROOT, ps=True))
+        self.assertTrue(G.check_command("npm install left-pad", ROOT, ps=True))
+        self.assertTrue(G.check_command("npx vite", ROOT, ps=True))
+
+    def test_reasons_are_plain(self):
+        self.assertIn("npm ci", run_check("npm --prefix web install x"))
+        self.assertIn("web/", run_check("npm ci"))
+        self.assertIn("--version", run_check("node -e 1"))
+
+
 if __name__ == "__main__":
     unittest.main()

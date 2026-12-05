@@ -10,10 +10,11 @@ from typing import Any, Callable, Optional
 
 from fastapi import FastAPI, HTTPException
 from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from ectd_engine.api import users
+from ectd_engine.api import dossier, users
 from ectd_engine.ledger import core
 from ectd_engine.ledger import run as ledger_run
 
@@ -21,7 +22,8 @@ log = logging.getLogger("ectd_engine.api")
 NOT_LOCAL_NOTE = "local demo, not a validated Part 11 system"
 MAX_FAILS = 5                                   # T-088: this many wrong passwords ...
 WINDOW = timedelta(minutes=15)                  # ... within this time lock the user for the same time
-_SAFE_ID = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
+DEV_ORIGINS = ("http://127.0.0.1:5173", "http://localhost:5173")      # T-089: where `npm run dev` serves the page
+_SAFE_ID =re.compile(r"^[A-Za-z0-9._-]{1,40}$")
 
 
 @dataclass
@@ -157,6 +159,8 @@ def create_app(settings=None):
     cfg = settings or Settings()
     app = FastAPI(title="eCTD Evidence Engine API", description=NOT_LOCAL_NOTE)
     _facts_cache = {}
+
+    app.add_middleware(CORSMiddleware, allow_origins=list(DEV_ORIGINS), allow_methods=["GET"], allow_headers=[])    # the Vite dev page only, read calls only
 
     @app.exception_handler(RequestValidationError)
     async def _bad_body(_request, exc):
@@ -343,6 +347,15 @@ def create_app(settings=None):
                     "meaning": req.meaning, "record_sha256": req.record_sha256, "signed_at_utc": core.parse_payload_strict(row[4])["signed_at_utc"], "note": NOT_LOCAL_NOTE}
         finally:
             conn.close()
+
+    @app.get("/dossier")
+    def get_dossier():
+        conn = cfg.connect()
+        try:
+            tree = dossier.build(conn, key(), cfg, approval_state, verify_result)
+        finally:
+            conn.close()
+        return {"dossier": tree, "note": NOT_LOCAL_NOTE}
 
     @app.get("/approval/{run_id}")
     def get_approval(run_id: str):

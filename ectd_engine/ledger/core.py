@@ -233,7 +233,7 @@ def write_anchor(row, key, anchors_dir=None):
     text = json.dumps({"seq": row[0], "entry_hash": row[6], "key_fingerprint": key_fingerprint(key)},
                       sort_keys=True, indent=1) + "\n"
     try:
-        f = open(path, "x", encoding="ascii")
+        f = open(path, "x", encoding="ascii", newline="\n")       # T-089: LF on every system, so the file bytes never depend on Windows
     except FileExistsError as e:
         raise LedgerError(f"anchor {path.name} already exists; anchors are never overwritten") from e
     with f:
