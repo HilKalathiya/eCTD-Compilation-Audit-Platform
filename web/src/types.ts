@@ -15,6 +15,65 @@ export interface DossierNode {
   children: DossierNode[];
 }
 
+// ---- the section workspace (GET /sections/{run}/doc, POST /sections/{run}/draft-text). The state of every chip is decided by the API, never here. ----
+export type ChipState = "VERIFIED" | "MISMATCH" | "UNTRACED" | "STALE" | "HUMAN_REVIEW";
+
+export interface DocText {
+  type: "text";
+  text: string;
+}
+
+export interface DocChip {
+  type: "chip";
+  fact_id: string | null;
+  label: string;
+  value: string;
+  unit: string;
+  state: ChipState;
+  reason: string;
+}
+
+export interface DocBlock {
+  id: string;
+  type: "heading" | "paragraph" | "row";
+  level: string; // "1".."3" for headings, "0" otherwise
+  human_review: boolean;
+  linked_facts: string[];
+  content: (DocText | DocChip)[];
+}
+
+export interface SectionDoc {
+  run_id: string;
+  blocks: DocBlock[];
+  checklist: { gates: Record<string, string>; chips: Record<ChipState, string> };
+  note: string;
+}
+
+export interface DraftPart {
+  t: "text" | "chip";
+  text?: string;
+  fact_id?: string | null;
+  value?: string;
+}
+
+export interface DraftBlock {
+  id: string;
+  type: "heading" | "paragraph" | "row";
+  parts: DraftPart[];
+}
+
+export interface DraftVerdict {
+  run_id: string;
+  dry_run: boolean;
+  verdict: "PASS" | "FAIL";
+  problems: { code: string; block: string; message: string }[];
+  untraced: { block: string; start: string; end: string; text: string }[]; // offsets in the block text, a chip counting as one character
+  chip_removed: boolean;
+  removed: string[];
+  saved_folder: string | null;
+  note: string;
+}
+
 export interface DossierResponse {
   dossier: DossierNode[];
   note: string;

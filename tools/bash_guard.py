@@ -671,6 +671,22 @@ def unittest_reason(args):
 
 
 NPM_SCRIPTS = ("test", "build", "dev", "lint")      # T-089: `npm run <one of these>`
+# T-090: `npm run X` also needs web/package.json scripts.X to equal this exact string, so a changed script cannot smuggle in another command.
+NPM_SCRIPT_PINS = {"test": "vitest run", "build": "tsc --noEmit && vite build",
+                   "dev": "vite --host 127.0.0.1 --port 5173 --strictPort", "lint": "tsc --noEmit"}
+WEB_PACKAGE = ROOT / "web" / "package.json"
+
+
+def npm_script_reason(name):
+    """None if web/package.json scripts.<name> is exactly the pinned string; else a plain reason (unreadable file = refused)."""
+    try:
+        scripts = json.loads(Path(WEB_PACKAGE).read_text(encoding="utf-8")).get("scripts", {})
+        have = scripts.get(name) if isinstance(scripts, dict) else None
+    except (OSError, ValueError, AttributeError):
+        return f"npm run {name}: web/package.json cannot be read, so the script is not checked"
+    if have != NPM_SCRIPT_PINS[name]:
+        return f"npm run {name}: web/package.json scripts.{name} is not the pinned command (a TASK CARD must change the pin in tools/bash_guard.py)"
+    return None
 
 
 def npm_reason(args, ctx):
@@ -701,7 +717,7 @@ def npm_reason(args, ctx):
     if words == ["ci"]:
         return None
     if len(words) == 2 and words[0] == "run" and words[1] in NPM_SCRIPTS:
-        return None
+        return npm_script_reason(words[1])
     return "npm: only `npm ci` and `npm run test|build|dev|lint` are allowed"
 
 

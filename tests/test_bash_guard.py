@@ -750,6 +750,43 @@ class NpmRules(unittest.TestCase):
         self.assertTrue(G.check_command("npm install left-pad", ROOT, ps=True))
         self.assertTrue(G.check_command("npx vite", ROOT, ps=True))
 
+    def test_script_pin_the_real_package_json_matches_the_pins(self):
+        pkg = json.loads((ROOT / "web" / "package.json").read_text(encoding="utf-8"))["scripts"]
+        for name, want in G.NPM_SCRIPT_PINS.items():
+            self.assertEqual(pkg.get(name), want, name)
+
+    def test_planted_changed_script_is_refused(self):
+        """T-090: change one script in a copy of package.json -> `npm run <it>` is refused with a reason naming the script."""
+        real = json.loads((ROOT / "web" / "package.json").read_text(encoding="utf-8"))
+        evil = {"test": "vitest run && node evil.js", "build": "vite build", "dev": "vite --host 0.0.0.0", "lint": "tsc"}
+        old = G.WEB_PACKAGE
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                for name, bad in evil.items():
+                    copy = json.loads(json.dumps(real))
+                    copy["scripts"][name] = bad
+                    fake = Path(d) / f"package_{name}.json"
+                    fake.write_text(json.dumps(copy), encoding="utf-8")
+                    G.WEB_PACKAGE = fake
+                    with self.subTest(script=name):
+                        why = run_check(f"npm --prefix web run {name}")
+                        self.assertTrue(why)
+                        self.assertIn(f"scripts.{name}", why)
+                        for other in G.NPM_SCRIPTS:                        # the other three scripts are untouched, so they still pass
+                            if other != name:
+                                self.assertIsNone(run_check(f"npm --prefix web run {other}"))
+                missing = Path(d) / "missing.json"                          # unreadable or missing script = refused (fail closed)
+                G.WEB_PACKAGE = missing
+                self.assertTrue(run_check("npm --prefix web run test"))
+                broken = Path(d) / "broken.json"
+                broken.write_text("{not json", encoding="utf-8")
+                G.WEB_PACKAGE = broken
+                self.assertTrue(run_check("npm --prefix web run build"))
+                G.WEB_PACKAGE = old
+                self.assertIsNone(run_check("npm --prefix web run test"))
+        finally:
+            G.WEB_PACKAGE = old
+
     def test_reasons_are_plain(self):
         self.assertIn("npm ci", run_check("npm --prefix web install x"))
         self.assertIn("web/", run_check("npm ci"))

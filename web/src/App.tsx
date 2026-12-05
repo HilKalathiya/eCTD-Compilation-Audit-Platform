@@ -2,12 +2,14 @@
 import { useEffect, useState } from "react";
 import { fetchDossier } from "./api";
 import { DossierTree } from "./DossierTree";
+import { SectionWorkspace } from "./SectionWorkspace";
 import type { DossierResponse } from "./types";
 
 type State = { kind: "loading" } | { kind: "error"; message: string } | { kind: "ready"; data: DossierResponse };
 
 export default function App() {
   const [state, setState] = useState<State>({ kind: "loading" });
+  const [open, setOpen] = useState<{ runId: string; title: string } | null>(null);
 
   useEffect(() => {
     let live = true;
@@ -26,15 +28,16 @@ export default function App() {
         <p>Dossier view: which sections are proven, which are blocked, and who owns them.</p>
       </header>
       <main>
-        {state.kind === "loading" && <p role="status">Loading the dossier...</p>}
-        {state.kind === "error" && (
+        {open && <SectionWorkspace runId={open.runId} title={open.title} onBack={() => setOpen(null)} />}
+        {!open && state.kind === "loading" && <p role="status">Loading the dossier...</p>}
+        {!open && state.kind === "error" && (
           <p role="alert" className="error">
             Could not load the dossier: {state.message}. Is the API running (python -m ectd_engine.api serve)?
           </p>
         )}
-        {state.kind === "ready" && (
+        {!open && state.kind === "ready" && (
           <>
-            {state.data.dossier.length === 0 ? <p>No runs in the ledger yet.</p> : <DossierTree nodes={state.data.dossier} />}
+            {state.data.dossier.length === 0 ? <p>No runs in the ledger yet.</p> : <DossierTree nodes={state.data.dossier} onOpen={(runId, title) => setOpen({ runId, title })} />}
             <p className="note">{state.data.note}</p>
           </>
         )}

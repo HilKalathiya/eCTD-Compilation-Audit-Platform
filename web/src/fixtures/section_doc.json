@@ -1,0 +1,29 @@
+{
+  "run_id": "run-aaaa",
+  "note": "local demo, not a validated Part 11 system",
+  "checklist": {
+    "gates": { "a": "pass", "b": "pass", "c": "fail" },
+    "chips": { "VERIFIED": "1", "MISMATCH": "1", "UNTRACED": "1", "STALE": "1", "HUMAN_REVIEW": "1" }
+  },
+  "blocks": [
+    { "id": "b0", "type": "heading", "level": "1", "human_review": false, "linked_facts": [], "content": [{ "type": "text", "text": "Quality overall summary" }] },
+    { "id": "b1", "type": "heading", "level": "2", "human_review": false, "linked_facts": [], "content": [{ "type": "text", "text": "Stability" }] },
+    {
+      "id": "b2", "type": "paragraph", "level": "0", "human_review": false, "linked_facts": [],
+      "content": [
+        { "type": "text", "text": "The proposed shelf life is " },
+        { "type": "chip", "fact_id": "F-VERIFIED", "label": "shelf", "value": "36", "unit": "months", "state": "VERIFIED", "reason": "ok" },
+        { "type": "text", "text": " months. Storage low " },
+        { "type": "chip", "fact_id": "F-MISMATCH", "label": "st_low", "value": "21", "unit": "C", "state": "MISMATCH", "reason": "the text shows 21 but the fact store holds 20" },
+        { "type": "text", "text": ", high " },
+        { "type": "chip", "fact_id": null, "label": "", "value": "25", "unit": "", "state": "UNTRACED", "reason": "the number has no fact id" },
+        { "type": "text", "text": ", excursion " },
+        { "type": "chip", "fact_id": "F-STALE", "label": "ex_low", "value": "15", "unit": "C", "state": "STALE", "reason": "the fact store now holds 16" },
+        { "type": "text", "text": " to " },
+        { "type": "chip", "fact_id": "F-REVIEW", "label": "ex_high", "value": "30", "unit": "C", "state": "HUMAN_REVIEW", "reason": "review route" },
+        { "type": "text", "text": "." }
+      ]
+    },
+    { "id": "b3", "type": "row", "level": "0", "human_review": false, "linked_facts": [], "content": [{ "type": "text", "text": "Dissolution\tNLT x" }] }
+  ]
+}

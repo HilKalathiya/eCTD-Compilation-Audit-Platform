@@ -5,8 +5,9 @@ from ectd_engine.ledger import core
 
 # Only the 2.3 writer exists today. A run is placed by the stem of its rendered .docx; an unknown stem or a run with no RENDER goes to 2.3 too.
 SECTION_OF_STEM = {"M23": "2.3"}
-DEFAULT_SECTION = "2.3"
-SECTION_TITLES = {"2.3": "Quality overall summary"}
+DEFAULT_SECTION = "2.3"              # only for a run that never reached RENDER (no file name to read)
+UNMAPPED = "UNMAPPED"                # T-090: a rendered docx whose stem is not in SECTION_OF_STEM; shown with a blocker, newest such run wins
+SECTION_TITLES = {"2.3": "Quality overall summary", UNMAPPED: "run with an unknown document name"}
 MODULE_TITLES = {"2": "Common technical document summaries", "3": "Quality"}
 RANK = {"BLOCKED": 0, "NEEDS_REVIEW": 1, "APPROVED": 2}        # lower = worse = shown first
 UNASSIGNED = "unassigned"
@@ -34,7 +35,7 @@ def section_of(events):
         if e[3] == "RENDER":
             path = str(e[4].get("docx_path", ""))
             stem = path.replace("\\", "/").rsplit("/", 1)[-1].rsplit(".", 1)[0]
-            return SECTION_OF_STEM.get(stem, DEFAULT_SECTION)
+            return SECTION_OF_STEM.get(stem, UNMAPPED)      # T-090: an unknown file name is never guessed to be 2.3
     return DEFAULT_SECTION
 
 
@@ -129,12 +130,16 @@ def build(conn, key, settings, approval_state, verify_result):
         verify = verify_result(conn, key, rid, settings)
         approved = approval_state(conn, key, rid, settings)["approved"]
         leaf = run_node(rid, ev, verify, approved)
+        if sec == UNMAPPED:
+            leaf["blockers"] = sorted(set(leaf["blockers"]) | {"UNMAPPED_SECTION"})
+            leaf["status"] = "BLOCKED"
         kids, status, proof, checks, blockers = rollup([leaf])
         sec_node = node(sec, f"{sec} {SECTION_TITLES.get(sec, '')}".strip(), "section", status, proof, checks, leaf["owner"], blockers, kids, run_id=rid)
-        modules.setdefault(sec.split(".")[0], []).append(sec_node)
+        modules.setdefault(UNMAPPED if sec == UNMAPPED else sec.split(".")[0], []).append(sec_node)
     tree = []
     for mod, secs in modules.items():
         kids, status, proof, checks, blockers = rollup(secs)
-        tree.append(node(f"M{mod}", f"Module {mod} {MODULE_TITLES.get(mod, '')}".strip(), "module", status, proof, checks, None, blockers, kids))
+        label = "Unmapped runs" if mod == UNMAPPED else f"Module {mod} {MODULE_TITLES.get(mod, '')}".strip()
+        tree.append(node(f"M{mod}", label, "module", status, proof, checks, None, blockers, kids))
     tree.sort(key=lambda m: (RANK[m["status"]], m["id"]))
     return tree

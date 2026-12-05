@@ -9,7 +9,9 @@ export function blockersFirst(nodes: DossierNode[]): DossierNode[] {
   return [...nodes].sort((a, b) => RANK[a.status] - RANK[b.status] || a.id.localeCompare(b.id));
 }
 
-function Row({ node }: { node: DossierNode }) {
+export type OpenSection = (runId: string, title: string) => void;
+
+function Row({ node, onOpen }: { node: DossierNode; onOpen?: OpenSection }) {
   const [open, setOpen] = useState(true);
   const kids = blockersFirst(node.children);
   const barWidth = node.proof_percent === "n/a" ? "0%" : node.proof_percent; // the API's own percent text, not worked out here
@@ -25,6 +27,11 @@ function Row({ node }: { node: DossierNode }) {
             <span className="toggle-space" />
           )}
           <span className="label">{node.label}</span>
+          {onOpen && node.kind === "section" && node.run_id && (
+            <button type="button" className="open" aria-label={`Open ${node.label}`} onClick={() => onOpen(node.run_id as string, node.label)}>
+              Open
+            </button>
+          )}
         </span>
         <span className={`chip chip-${node.status}`}>{CHIP_TEXT[node.status]}</span>
         <span className="proof" title="numbers traced to a source / numbers in the document">
@@ -47,7 +54,7 @@ function Row({ node }: { node: DossierNode }) {
       {open && kids.length > 0 && (
         <ul>
           {kids.map((child) => (
-            <Row key={child.id} node={child} />
+            <Row key={child.id} node={child} onOpen={onOpen} />
           ))}
         </ul>
       )}
@@ -55,7 +62,7 @@ function Row({ node }: { node: DossierNode }) {
   );
 }
 
-export function DossierTree({ nodes }: { nodes: DossierNode[] }) {
+export function DossierTree({ nodes, onOpen }: { nodes: DossierNode[]; onOpen?: OpenSection }) {
   return (
     <section aria-label="Dossier">
       <div className="head-row" aria-hidden="true">
@@ -67,7 +74,7 @@ export function DossierTree({ nodes }: { nodes: DossierNode[] }) {
       </div>
       <ul className="tree">
         {blockersFirst(nodes).map((node) => (
-          <Row key={node.id} node={node} />
+          <Row key={node.id} node={node} onOpen={onOpen} />
         ))}
       </ul>
     </section>

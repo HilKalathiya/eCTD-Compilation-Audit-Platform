@@ -1,6 +1,6 @@
 # Dossier view (T-089, C4.5)
 
-**Local demo, not a validated system.** One web page that shows the dossier as a tree. It uses only `GET /dossier` of the local API (docs/API.md). It has no editing and no evidence panel yet (C4.6, C4.7).
+**Local demo, not a validated system.** One web page that shows the dossier as a tree. It uses only `GET /dossier` of the local API (docs/API.md). Section editing is described below (T-090); there is no evidence panel yet (C4.7).
 
 ## In plain words
 Each row is a Module, a section (2.3, 3.2.P.5 ...) or the newest run of a section. Each row shows:
@@ -25,6 +25,31 @@ Python only (`ectd_engine/api/dossier.py`). The page never adds, divides or roun
 - Checks = gates passed + cross-check passed + `verify --run` passed, out of (number of gates + 2).
 - Which section a run belongs to: from the rendered file name (`M23.docx` = 2.3). Only the 2.3 writer exists today, so only Module 2 / 2.3 appears. Module 3 sections show up when their writers write runs (add the file stem to `SECTION_OF_STEM` in `dossier.py`).
 
+## Section workspace (T-090, C4.6)
+Click **Open** on a section row and the page shows that section's newest run: the rendered text on a serif "paper" canvas in a Tiptap editor, an outline (headings) and a checklist on the left. Calls: `GET /sections/{run_id}/doc` and `POST /sections/{run_id}/draft-text` (docs/API.md style, local only). Not in this task: evidence panel / click-to-source (C4.7), signing changes.
+
+**Every number is a locked fact chip** (a node that is `atom`: no cursor inside). While a chip is selected, typing, pasting and printable keys do nothing. Backspace/Delete remove the WHOLE chip; the check then answers `CHIP_REMOVED` and the page shows "Chip removed (blocker)". Copying a chip is fine (it still points at a fact); a chip whose fact id is not in the run is refused (`UNKNOWN_CHIP`).
+
+| Chip state | Decided by Python when | Colour |
+|---|---|---|
+| VERIFIED | shown value = fact store of the run = cross-check MATCH | green |
+| MISMATCH | shown value differs from the store, the cross-check FAILed it or never traced it, or the fact id is not in the store | red |
+| UNTRACED | no fact id (a number with no span, or plain text digits) | orange |
+| STALE | the fact store of NOW holds another value than the run used (a fact that cannot be found now is not called stale; if the store cannot be read, nothing is stale) | yellow |
+| HUMAN_REVIEW | the number sits in a block that starts `HUMAN REVIEW REQUIRED:` and has no worse state | purple |
+
+Order when several apply: UNTRACED, MISMATCH, STALE, HUMAN_REVIEW, VERIFIED. The page only maps a state name to a colour; it never works out a state.
+
+**Typed digits.** After each edit (350 ms pause) the page sends the text with `dry_run: true`. The API runs the writer's own digit rule (`render/numbers.find_numbers`, number words included) and answers the positions; the page underlines them. No digit rule exists in JavaScript. A chip with no fact id counts as typed text. Offsets count a chip as one character; positions are counted in Python characters, so text outside the basic plane could shift a mark.
+
+**Save as new draft** (`dry_run: false`): writes `drafts/<run_id>/edit_<n>/draft_text.json` and `draft_text.txt` (chips written `[[label]]`, the writer's placeholder name), always a NEW folder, never inside a run folder. It does not touch the run, the ledger or any signature (signing = C4.9). The verdict (`PASS`/`FAIL`, problem codes) comes back and is shown. The check is the digit rule + the validator's `FORBIDDEN` form rule + the chip rules; the full per-unit writer gates (pattern and vocabulary) need the writer's task objects, which a run folder does not keep, so they do not run on edited text yet.
+
+**Dossier fix.** A run whose docx stem is not in `SECTION_OF_STEM` is shown as section `UNMAPPED` (module "Unmapped runs") with blocker `UNMAPPED_SECTION`; it is never placed under 2.3. Only the newest unmapped run is listed.
+
+**Guard.** `npm run test|build|dev|lint` is allowed only while `web/package.json` scripts equal the strings pinned in `tools/bash_guard.py` (`NPM_SCRIPT_PINS`). Changing a script needs a task card that changes the pin.
+
+CORS now also allows `POST` with `Content-Type`, still only from the two dev origins.
+
 ## Start it
 ```
 python -m ectd_engine.api serve                  # the API, http://127.0.0.1:8087 (Postgres and the ledger key needed, see docs/API.md)
@@ -33,7 +58,7 @@ npm --prefix web run dev                         # the page, http://127.0.0.1:51
 ```
 Other commands: `npm --prefix web run test` (Vitest), `npm --prefix web run build`, `npm --prefix web run lint` (type check). The API base can be changed with `VITE_API_BASE` (default `http://127.0.0.1:8087`).
 
-The API allows cross-origin reads (CORS) only from `http://127.0.0.1:5173` and `http://localhost:5173`, GET only.
+The API allows cross-origin calls (CORS) only from `http://127.0.0.1:5173` and `http://localhost:5173` (GET, plus POST for the editor's draft check).
 
 ## Limits, said plainly
 - No login on the read calls (localhost only), same as the rest of the API.

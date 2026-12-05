@@ -6,15 +6,15 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, List, Literal, Optional
 
 from fastapi import FastAPI, HTTPException
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from ectd_engine.api import dossier, users
+from ectd_engine.api import dossier, section_doc, users
 from ectd_engine.ledger import core
 from ectd_engine.ledger import run as ledger_run
 
@@ -37,6 +37,7 @@ class Settings:
     root: Path = field(default_factory=lambda: core.REPO_ROOT)
     csv_path: Optional[Path] = None
     now: Optional[Callable[[], datetime]] = None       # tests set a clock; default = the real UTC time
+    current_facts: Optional[Callable[[], Any]] = None  # T-090: the fact store as it is NOW (for the STALE chip state); tests set it, default = CSV + specification store
 
     def clock(self):
         return self.now() if self.now else datetime.now(timezone.utc)
@@ -58,6 +59,26 @@ class SignRequest(BaseModel):
 
     def __repr__(self):
         return f"SignRequest(run_id={self.run_id!r}, user_id={self.user_id!r}, meaning={self.meaning!r}, password=***)"
+
+
+class DraftPart(BaseModel):
+    """One piece of an edited block: plain text, or a fact chip (fact_id; a chip with no fact_id is typed-out text and is checked as text)."""
+    t: Literal["text", "chip"]
+    text: Optional[str] = Field(default=None, max_length=section_doc.MAX_PART)
+    fact_id: Optional[str] = Field(default=None, max_length=300)
+    value: Optional[str] = Field(default=None, max_length=100)
+
+
+class DraftBlock(BaseModel):
+    id: str = Field(max_length=40)
+    type: Literal["heading", "paragraph", "row"]
+    parts: List[DraftPart] = Field(max_length=2000)
+
+
+class DraftRequest(BaseModel):
+    """Body of POST /sections/{run_id}/draft-text. dry_run=true only checks (the editor asks while you type); false also saves a new draft file."""
+    blocks: List[DraftBlock] = Field(max_length=section_doc.MAX_BLOCKS)
+    dry_run: bool = False
 
 
 def s(value):
@@ -160,7 +181,7 @@ def create_app(settings=None):
     app = FastAPI(title="eCTD Evidence Engine API", description=NOT_LOCAL_NOTE)
     _facts_cache = {}
 
-    app.add_middleware(CORSMiddleware, allow_origins=list(DEV_ORIGINS), allow_methods=["GET"], allow_headers=[])    # the Vite dev page only, read calls only
+    app.add_middleware(CORSMiddleware, allow_origins=list(DEV_ORIGINS), allow_methods=["GET", "POST"], allow_headers=["Content-Type"])    # the Vite dev page only; POST is used by the editor's draft-text call (T-090)
 
     @app.exception_handler(RequestValidationError)
     async def _bad_body(_request, exc):
@@ -234,6 +255,44 @@ def create_app(settings=None):
                  for u, a in last.items()]
         return {"run_id": run_id, "units": units, "accepted": str(sum(1 for u in units if u["status"] == "accepted")),
                 "rejected": str(sum(1 for u in units if u["status"] == "rejected"))}
+
+    def run_doc(run_id):
+        """(events, render dir, document) of one run for the section workspace."""
+        conn = cfg.connect()
+        try:
+            evs = need_run(conn, run_id)
+        finally:
+            conn.close()
+        render = render_of(evs)
+        if render is None:
+            raise HTTPException(404, f"run {run_id} has no RENDER event")
+        rdir = (Path(cfg.root) / render["docx_path"]).parent
+        if not (rdir / "M23.html").is_file():
+            raise HTTPException(404, f"rendered html not found for run {run_id}")
+        snapshot = fact_rows(run_id)
+        try:
+            current = cfg.current_facts() if cfg.current_facts else fact_rows(None)
+        except Exception:                                  # the fact store of now cannot be read: no chip is called STALE
+            current = None
+        return evs, rdir, section_doc.build_doc(rdir, snapshot, current)
+
+    @app.get("/sections/{run_id}/doc")
+    def get_section_doc(run_id: str):
+        evs, _rdir, doc = run_doc(run_id)
+        gates = next((e[4].get("gates", {}) for e in reversed(evs) if e[3] == "VALIDATOR"), {})
+        return {"run_id": run_id, "blocks": doc["blocks"],
+                "checklist": {"gates": {g: s(v) for g, v in sorted(gates.items())}, "chips": doc["counts"]}, "note": NOT_LOCAL_NOTE}
+
+    @app.post("/sections/{run_id}/draft-text")
+    def post_draft_text(run_id: str, req: DraftRequest):
+        if not _SAFE_ID.match(run_id):
+            raise HTTPException(400, "run id has characters that are not allowed")
+        _evs, rdir, doc = run_doc(run_id)
+        blocks = [{"id": b.id, "type": b.type, "parts": [p.model_dump() for p in b.parts]} for b in req.blocks]
+        verdict = section_doc.check_draft(section_doc.chip_ids(doc["blocks"]), blocks, section_doc.read_placement_labels(rdir))
+        saved = None if req.dry_run else section_doc.save_draft(cfg.root, run_id, blocks, verdict)
+        return {"run_id": run_id, "dry_run": req.dry_run, "verdict": verdict["verdict"], "problems": verdict["problems"], "untraced": verdict["untraced"],
+                "chip_removed": verdict["chip_removed"], "removed": verdict["removed"], "saved_folder": saved, "note": NOT_LOCAL_NOTE}
 
     def fact_rows(run_id=None):
         """Fact rows from the saved snapshot of a run, or (no run) from the stability CSV and the specification store."""
