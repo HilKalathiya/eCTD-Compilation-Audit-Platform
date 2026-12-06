@@ -154,6 +154,43 @@ class CsvSource(EvidenceBase):
         self.assertEqual(c("value", "98.50", "98.5", "x")[0], "CHECK_FAILED")                      # string-equal, not number-equal
         self.assertEqual(c("value", "98.5", "", "x")[0], "CHECK_FAILED")
 
+    def reason_code(self, got):
+        self.assertEqual(got[0], "CHECK_FAILED", got)
+        return got[1].split(":")[0]
+
+    def test_t094_planted_meaning_checks_each_fails_with_its_own_reason(self):
+        """Same number, wrong meaning: the facts are fixed, only the cell is edited. Each planted cell fails with its OWN reason; the good cells pass."""
+        c = evidence.check_highlight
+        nlt, nmt = {"limit_kind": "NLT"}, {"limit_kind": "NMT"}
+        self.assertEqual(self.reason_code(c("limit", "NMT 80", "80", "x", nlt)), "LIMIT_DIRECTION")           # a flipped limit shares the number
+        self.assertEqual(self.reason_code(c("limit", "not more than 80", "80", "x", nlt)), "LIMIT_DIRECTION")
+        self.assertEqual(self.reason_code(c("limit", "NLT 80", "80", "x", nmt)), "LIMIT_DIRECTION")
+        self.assertEqual(self.reason_code(c("limit", "80", "80", "x", nlt)), "LIMIT_DIRECTION")               # no direction word at all, the fact has one
+        self.assertEqual(self.reason_code(c("limit", "NLT 80", "80", "x", {"limit_kind": "ABOUT"})), "LIMIT_DIRECTION")   # an unknown kind never passes
+        for cell in ("NLT 80", "NLT. 80", "not less than 80", "Not Less Than 80"):
+            self.assertEqual(c("limit", cell, "80", "x", nlt)[0], "PASS", cell)
+        for cell in ("NMT 80", "NMT. 80", "not more than 80"):
+            self.assertEqual(c("limit", cell, "80", "x", nmt)[0], "PASS", cell)
+        self.assertEqual(self.reason_code(c("limit", "NLT 81", "80", "x", nlt)), "the cell says something other than the fact's value")   # the number is still checked
+        dis = {"attribute": "Dissolution (15 min)"}
+        self.assertEqual(c("attribute", "Dissolution (15 min)", "15", "x", dis)[0], "PASS")
+        self.assertEqual(self.reason_code(c("attribute", "Assay (15 min)", "15", "x", dis)), "ATTRIBUTE")      # same minutes, another test
+        self.assertEqual(self.reason_code(c("attribute", "dissolution (15 min)", "15", "x", dis)), "ATTRIBUTE")   # the case as stored
+        crt, fid_lo, fid_hi = {"condition": "20-25C CRT"}, "M23-P8|20-25C CRT|storage_low|36", "M23-P8|20-25C CRT|storage_high|36"
+        self.assertEqual((c("condition", "20-25C CRT", "20", fid_lo, crt)[0], c("condition", "20-25C CRT", "25", fid_hi, crt)[0]), ("PASS", "PASS"))
+        self.assertEqual(self.reason_code(c("condition", "20-25C XYZ", "20", fid_lo, crt)), "CONDITION")        # another condition word
+        self.assertEqual(self.reason_code(c("condition", "20-25C", "20", fid_lo, crt)), "CONDITION")           # the word is missing but the fact has one
+        self.assertEqual(self.reason_code(c("condition", "25-20C CRT", "25", fid_lo, crt)), "CONDITION_ORDER")   # low above high
+        self.assertEqual(c("condition", "20-25C", "20", fid_lo, {"condition": "20-25C"})[0], "PASS")           # the fact has no word: none is required
+
+    def test_t094_over_the_api_a_flipped_limit_cell_fails(self):
+        self.write_snapshot(**{FID_L: {"limit_kind": "NMT"}})                 # the fact says NMT, the cell (NLT 80) keeps the number 80
+        j = self.get(FID_L).json()
+        self.assertEqual(j["check"], "CHECK_FAILED")
+        self.assertTrue(j["check_reason"].startswith("LIMIT_DIRECTION"), j["check_reason"])
+        self.write_snapshot()
+        self.assertEqual(self.check_of(FID_L)[0], "PASS")
+
     def test_t093_over_the_api_a_changed_limit_cell_and_condition_cell_fail(self):
         self.edit_row(4, "NLT 80", "NLT 81")
         self.assertEqual(self.check_of(FID_L)[0], "CHECK_FAILED")

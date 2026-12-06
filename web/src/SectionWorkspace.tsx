@@ -7,7 +7,7 @@ import { fetchSectionDoc, postDraftText } from "./api";
 import { NodeSelection } from "@tiptap/pm/state";
 import { EvidencePanel } from "./EvidencePanel";
 import { BlockKind, FactChip, STATE_COLOR, UntracedMarks, untracedKey } from "./FactChip";
-import type { ChipState, DocBlock, DraftBlock, DraftPart, DraftVerdict, PanelChip, SectionDoc } from "./types";
+import type { ChipState, DocBlock, DraftBlock, DraftChip, DraftPart, DraftVerdict, PanelChip, SectionDoc } from "./types";
 
 const STATES: ChipState[] = ["VERIFIED", "MISMATCH", "UNTRACED", "STALE", "HUMAN_REVIEW", "DRAFT_UNCHECKED"];
 
@@ -96,6 +96,7 @@ export function SectionWorkspace(props: Props) {
 
 function Workspace({ runId, doc, debounceMs = 350, onEditor }: Props & { doc: SectionDoc }) {
   const [verdict, setVerdict] = useState<DraftVerdict | null>(null);
+  const [draftChips, setDraftChips] = useState<DraftChip[] | null>(null); // the chips of the last draft answer: when there is one, the checklist counts THEM (counting only; the states are the API's)
   const [outline, setOutline] = useState<{ level: number; text: string; pos: number }[]>([]);
   const [problem, setProblem] = useState<string | null>(null);
   const [panel, setPanel] = useState<PanelChip | null>(null);
@@ -119,6 +120,7 @@ function Workspace({ runId, doc, debounceMs = 350, onEditor }: Props & { doc: Se
         .then((v) => {
           if (mine !== seq.current || ed.isDestroyed) return;
           setVerdict(v);
+          if (v.chips) setDraftChips(v.chips);
           setProblem(null);
           ed.view.dispatch(ed.state.tr.setMeta(untracedKey, v.untraced.map((u) => ({ block: u.block, start: Number(u.start), end: Number(u.end), text: u.text }))));
         })
@@ -161,6 +163,7 @@ function Workspace({ runId, doc, debounceMs = 350, onEditor }: Props & { doc: Se
     postDraftText(runId, toBlocks(editor), false)
       .then((v) => {
         setVerdict(v);
+        if (v.chips) setDraftChips(v.chips);
         setProblem(null);
         const answers = v.chips ?? [];
         let index = 0;
@@ -204,10 +207,16 @@ function Workspace({ runId, doc, debounceMs = 350, onEditor }: Props & { doc: Se
     postDraftText(runId, toBlocks(editor), false)
       .then((v) => {
         setVerdict(v);
+        if (v.chips) setDraftChips(v.chips);
         setProblem(null);
       })
       .catch((e: unknown) => setProblem(e instanceof Error ? e.message : String(e)));
   };
+
+  // Counts of the view that is shown: the last draft answer, else the run's own document. Only counting here, never deciding a state.
+  const counts: Record<ChipState, string> = draftChips
+    ? (Object.fromEntries(STATES.map((s) => [s, String(draftChips.filter((c) => c.state === s).length)])) as Record<ChipState, string>)
+    : doc.checklist.chips;
 
   return (
     <div className={panel ? "workspace with-panel" : "workspace"}>
@@ -240,7 +249,7 @@ function Workspace({ runId, doc, debounceMs = 350, onEditor }: Props & { doc: Se
             {STATES.map((s) => (
               <li key={s} data-state-count={s}>
                 <span className="swatch" style={{ background: STATE_COLOR[s].background }} aria-hidden="true" />
-                {STATE_COLOR[s].label}: <strong>{doc.checklist.chips[s]}</strong>
+                {STATE_COLOR[s].label}: <strong>{counts[s]}</strong>
               </li>
             ))}
           </ul>

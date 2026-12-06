@@ -10,7 +10,14 @@ import docFixture from "./fixtures/section_doc.json";
 import { SectionWorkspace } from "./SectionWorkspace";
 import type { DraftBlock, DraftVerdict, SectionDoc } from "./types";
 
-const STATES = ["VERIFIED", "MISMATCH", "UNTRACED", "STALE", "HUMAN_REVIEW"] as const;
+const STATES = ["VERIFIED", "MISMATCH", "UNTRACED", "STALE", "HUMAN_REVIEW", "DRAFT_UNCHECKED"] as const;
+
+/** The run document of the fixture plus ONE amber chip (the fixture file itself stays as it is, so the other tests keep their five chips). */
+function withAmber(): SectionDoc {
+  const doc = JSON.parse(JSON.stringify(docFixture)) as SectionDoc;
+  doc.blocks[2].content.push({ type: "text", text: " draft " }, { type: "chip", fact_id: "F-DRAFT", label: "dr", value: "40", unit: "C", state: "DRAFT_UNCHECKED", reason: "the cross-check did not trace this fact" });
+  return doc;
+}
 
 /** What the API would answer for a draft: the real rule lives in Python; this stub only plays its answer back. */
 function verdictFor(blocks: DraftBlock[], dryRun: boolean, extra: Partial<DraftVerdict> = {}): DraftVerdict {
@@ -67,14 +74,24 @@ describe("section workspace", () => {
   beforeEach(() => serve());
   afterEach(() => vi.unstubAllGlobals());
 
-  it("renders the five chip states in five different colours, as the API says", async () => {
+  it("renders the six chip states in six different colours, as the API says", async () => {
+    serve(withAmber());
     await open();
     const seen = STATES.map((s) => chipEl(s).style.background);
-    expect(new Set(seen).size).toBe(5);
+    expect(new Set(seen).size).toBe(6);
     STATES.forEach((s) => expect(chipEl(s).style.background).toBe(colorOf(STATE_COLOR[s].background)));
     expect(chipEl("VERIFIED").textContent).toBe("36");
     expect(chipEl("UNTRACED").getAttribute("data-fact-id")).toBe("");
     expect(chipEl("MISMATCH").getAttribute("contenteditable")).toBe("false");
+  });
+
+  it("an amber (draft, not cross-checked) chip renders with its label and its value", async () => {
+    serve(withAmber());
+    await open();
+    const amber = chipEl("DRAFT_UNCHECKED");
+    expect(amber.textContent).toBe("40");
+    expect(amber.getAttribute("title")).toContain(STATE_COLOR.DRAFT_UNCHECKED.label);
+    expect(amber.getAttribute("title")).toContain("the cross-check did not trace this fact");
   });
 
   it("a planted mismatch chip is red and a verified one is green", async () => {

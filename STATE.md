@@ -1,5 +1,8 @@
 ﻿# STATE (newest first; Claude Code keeps this <= 40 lines; Hil re-uploads it to the Claude Project after each milestone)
 
+## 2026-12-06 — T-094 (C4.7 fix 2: highlight checks test meaning) — done
+- Highlight check also compares meaning: limit direction vs `limit_kind` (LIMIT_DIRECTION), attribute name (ATTRIBUTE), condition word (CONDITION), low<=high (CONDITION_ORDER). Checklist counts follow the last draft answer (DRAFT_UNCHECKED counted after a fix click). Real run still 30/30 PASS; full suite 1366 OK (1 skipped: Langfuse), vitest 36 OK, build 0, FLAGS none. A bare-number limit cell now fails when the fact has a limit_kind; GLOSSARY.md not touched (not in card paths).
+
 ## 2026-12-06 — T-093 (C4.7 fix: no green without the cross-check; every highlight can fail) — done (suite line last)
 - **Chips:** a draft chip is VERIFIED only with a MATCH row for that fact+value in the run's `crosscheck.csv`; a FAIL row = MISMATCH; no row = new 6th state `DRAFT_UNCHECKED` (amber, in the checklist counts). **Evidence:** every answer has `check` PASS/CHECK_FAILED + `check_reason` (value = string-equal; limit = one allowlisted word NLT/NMT/NLT./NMT./not less than/not more than then string-equal; condition/time = whole-cell regex that must give exactly the chip's value; unreadable = CHECK_FAILED). Unknown fact id echoed max 64 chars. Web: amber colour + list entry + shows the check, no state logic.
 - **Proof:** real run `run-af661ef4fddb`: highlight checks 30/30 PASS, 0 null. Planted: FAIL row, no row, MATCH row, `20-30C CRT`, `NLT 81`, `min. 80`.

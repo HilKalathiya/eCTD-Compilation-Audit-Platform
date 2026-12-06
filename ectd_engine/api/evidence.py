@@ -73,33 +73,55 @@ def values_equal(cell, value_text):
 
 
 PASS, CHECK_FAILED = "PASS", "CHECK_FAILED"
-LIMIT_WORDS = re.compile(r"^(?:NLT\.?|NMT\.?|not less than|not more than)\s+(.*)$", re.IGNORECASE)     # the ONLY words that may stand in front of a limit number (an allowlist)
-TEMP_CELL = re.compile(r"^(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?)C(?: [A-Za-z]+)?$")                         # a storage condition such as "20-25C CRT" (whole cell, nothing left over)
-TIME_CELL = re.compile(r"^[A-Za-z][A-Za-z ]*\((\d+) min\)$")                                         # a dissolution attribute such as "Dissolution (15 min)"
+LIMIT_WORDS = re.compile(r"^(NLT\.?|NMT\.?|not less than|not more than)\s+(.*)$", re.IGNORECASE)     # the ONLY words that may stand in front of a limit number (an allowlist)
+WORD_DIRECTION = {"nlt": "min", "not less than": "min", "nmt": "max", "not more than": "max"}         # allowlist: limit word -> direction (a floor or a ceiling)
+KIND_DIRECTION = {"NLT": "min", "NMT": "max"}                                                         # the fact's limit_kind -> direction
+TEMP_CELL = re.compile(r"^(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?)C(?: ([A-Za-z]+))?$")                       # a storage condition such as "20-25C CRT" (whole cell, nothing left over); group 3 = the label
+TIME_CELL = re.compile(r"^([A-Za-z][A-Za-z ]*)\((\d+) min\)$")                                       # a dissolution attribute such as "Dissolution (15 min)": group 1 = the name, group 2 = the minutes
+LIMIT_DIRECTION, ATTRIBUTE, CONDITION, CONDITION_ORDER = "LIMIT_DIRECTION", "ATTRIBUTE", "CONDITION", "CONDITION_ORDER"
 
 
-def check_highlight(highlight, cell, expected, fact_id):
-    """(PASS | CHECK_FAILED, reason): does the highlighted cell really say the fact's value? Never None: a cell that cannot be read is CHECK_FAILED.
-    value cell = string-equal; limit cell = string-equal after dropping ONE allowlisted limit word; condition / attribute cell = a whole-cell regex that must yield exactly the value."""
+def check_highlight(highlight, cell, expected, fact_id, fact=None):
+    """(PASS | CHECK_FAILED, reason): does the highlighted cell really say what the fact says? Never None: a cell that cannot be read is CHECK_FAILED.
+    value cell = string-equal; limit cell = ONE allowlisted limit word whose direction equals the fact's limit_kind, then string-equal number;
+    condition cell = whole-cell regex, low <= high, the label equals the fact's, then the right end; attribute cell = the name before "(" equals the fact's attribute, then the minutes.
+    `fact` = the fact row (limit_kind / attribute / condition); None = only the value is compared. A failing reason starts with its code (LIMIT_DIRECTION, ATTRIBUTE, CONDITION, CONDITION_ORDER)."""
     cell, expected = (cell or "").strip(), (expected or "").strip()
+    fact = fact if isinstance(fact, dict) else {}
     if not expected:
         return CHECK_FAILED, "the fact has no value to compare"
     if highlight == "value":
         got = cell
     elif highlight == "limit":
         m = LIMIT_WORDS.match(cell)
-        got = m.group(1).strip() if m else cell
+        kind = str(fact.get("limit_kind") or "").strip()
+        if kind:
+            want = KIND_DIRECTION.get(kind.upper())
+            said = WORD_DIRECTION.get(m.group(1).lower().rstrip(".")) if m else None
+            if want is None or said != want:
+                return CHECK_FAILED, f"{LIMIT_DIRECTION}: the cell's limit word points {said or 'nowhere'}, the fact's limit_kind {kind} means {want or 'an unknown direction'}"
+        got = m.group(2).strip() if m else cell
     elif highlight == "condition":
         m = TEMP_CELL.match(cell)
         end = fact_id.split("|")[-2] if fact_id.count("|") >= 2 else ""
         if not m or end not in ("storage_low", "storage_high"):
             return CHECK_FAILED, "the condition cell cannot be read as a temperature range"
+        if Decimal(m.group(1)) > Decimal(m.group(2)):
+            return CHECK_FAILED, f"{CONDITION_ORDER}: the range in the cell runs from a higher to a lower temperature"
+        fm = TEMP_CELL.match(str(fact.get("condition") or "").strip())
+        label = (fm.group(3) or "") if fm else ""
+        if label and (m.group(3) or "") != label:
+            return CHECK_FAILED, f"{CONDITION}: the cell says {m.group(3) or 'no condition word'}, the fact's condition is {label}"
         got = m.group(1 if end == "storage_low" else 2)
     elif highlight == "attribute":
         m = TIME_CELL.match(cell)
         if not m:
             return CHECK_FAILED, "the attribute cell cannot be read as a time point"
-        got = m.group(1)
+        if fact:
+            stored = str(fact.get("attribute") or "").split("(")[0].strip()
+            if m.group(1).strip() != stored:
+                return CHECK_FAILED, f"{ATTRIBUTE}: the cell names {m.group(1).strip()!r}, the fact's attribute is {stored!r}"
+        got = m.group(2)
     else:
         return CHECK_FAILED, "this column has no check"
     if got == expected:
@@ -171,7 +193,7 @@ def describe(fact_id, row, files, pdfs, lookup, column=None, expected=None):
             raise EvidenceError(404, NO_SOURCE, "the source file has no such column")
         cell = cells[header.index(highlight)] if header.index(highlight) < len(cells) else ""
         want = row.get("value_text") if expected is None else expected
-        verdict, why = check_highlight(highlight, cell, str(want if want is not None else ""), fact_id)
+        verdict, why = check_highlight(highlight, cell, str(want if want is not None else ""), fact_id, row)
         equal = (verdict == PASS) if highlight in ("value", "limit") else None
         return {**base, "kind": "csv_row", "row": str(n), "header": list(header), "cells": [c for c in cells], "highlight": highlight,
                 "highlight_index": str(header.index(highlight)), "cell_text": cell, "derived_from": derived_from,

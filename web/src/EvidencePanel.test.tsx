@@ -106,13 +106,13 @@ const FIXED: DraftChip[] = [
   { fact_id: "F-REVIEW", value: "30", unit: "C", state: "HUMAN_REVIEW", reason: "" },
 ];
 
-function serveWorkspace() {
+function serveWorkspace(chips: DraftChip[] = FIXED) {
   posts.length = 0;
   const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
     if (init?.method === "POST") {
       const body = JSON.parse(String(init.body)) as { blocks: DraftBlock[]; dry_run: boolean };
       posts.push({ dryRun: body.dry_run, blocks: body.blocks });
-      const verdict: DraftVerdict = { run_id: "run-aaaa", dry_run: body.dry_run, verdict: "PASS", problems: [], untraced: [], chip_removed: false, removed: [], saved_folder: body.dry_run ? null : "drafts/run-aaaa/edit_1", chips: FIXED, note: "n" };
+      const verdict: DraftVerdict = { run_id: "run-aaaa", dry_run: body.dry_run, verdict: "PASS", problems: [], untraced: [], chip_removed: false, removed: [], saved_folder: body.dry_run ? null : "drafts/run-aaaa/edit_1", chips, note: "n" };
       return answer(verdict);
     }
     if (String(url).includes("/evidence/")) return answer(CSV);
@@ -170,5 +170,20 @@ describe("evidence panel inside the workspace", () => {
     expect(document.querySelector('[data-fact-chip][data-fact-id="F-MISMATCH"]')?.getAttribute("data-state")).toBe("VERIFIED");
     expect(screen.getByTestId("saved").textContent).toContain("drafts/run-aaaa/edit_1");
     expect(screen.queryByRole("button", { name: "Use source value" })).toBeNull(); // it is VERIFIED now
+  });
+
+  it("T-094: after a fix click the checklist counts the draft answer, so DRAFT_UNCHECKED is 1 (it was 0 in the run's own document)", async () => {
+    serveWorkspace([
+      { fact_id: "F-VERIFIED", value: "36", unit: "months", state: "VERIFIED", reason: "" },
+      { fact_id: "F-MISMATCH", value: "20", unit: "C", state: "DRAFT_UNCHECKED", reason: "the cross-check did not trace this fact" },
+      { fact_id: "F-STALE", value: "15", unit: "C", state: "VERIFIED", reason: "" },
+    ]);
+    const editor = await openWorkspace();
+    const count = (s: string) => document.querySelector(`[data-state-count="${s}"] strong`)?.textContent;
+    expect([count("DRAFT_UNCHECKED"), count("MISMATCH")]).toEqual(["0", "1"]); // the run's own document
+    select(editor, "MISMATCH");
+    fireEvent.click(await screen.findByRole("button", { name: "Use source value" }));
+    await waitFor(() => expect(count("DRAFT_UNCHECKED")).toBe("1"));
+    expect([count("VERIFIED"), count("MISMATCH"), count("STALE")]).toEqual(["2", "0", "0"]); // counted from the answer's three chips
   });
 });
