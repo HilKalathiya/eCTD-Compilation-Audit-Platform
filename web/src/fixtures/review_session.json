@@ -1,0 +1,14 @@
+{
+  "run_id": "run-test",
+  "session_id": "sess-1",
+  "count": "3",
+  "note": "local demo, not a validated Part 11 system",
+  "items": [
+    {"item_id": "F-low", "fact_id": "F-low", "kind": "fact", "label": "Assay at 36 months", "unit": "%", "value": "98.5", "reasons": ["NEAR_LIMIT"], "risk": "30",
+     "blind": false, "location": {"file": "stab.csv", "locator": "row=2", "page": "5"}, "decision": null},
+    {"item_id": "F-blind", "fact_id": "F-blind", "kind": "fact", "label": "Impurity at 24 months", "unit": "%", "value": null, "reasons": ["OOS", "CHECK_FAILED"], "risk": "165",
+     "blind": true, "location": {"file": "stab.csv", "locator": "row=9", "page": "6"}, "decision": null},
+    {"item_id": "F-mid", "fact_id": "F-mid", "kind": "fact", "label": "Dissolution minimum", "unit": "%", "value": "91.00", "reasons": ["HUMAN_REVIEW"], "risk": "60",
+     "blind": false, "location": {"file": "stab.csv", "locator": "row=5", "page": "5"}, "decision": null}
+  ]
+}

@@ -78,7 +78,7 @@ WORD_DIRECTION = {"nlt": "min", "not less than": "min", "nmt": "max", "not more 
 KIND_DIRECTION = {"NLT": "min", "NMT": "max"}                                                         # the fact's limit_kind -> direction
 TEMP_CELL = re.compile(r"^(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?)C(?: ([A-Za-z]+))?$")                       # a storage condition such as "20-25C CRT" (whole cell, nothing left over); group 3 = the label
 TIME_CELL = re.compile(r"^([A-Za-z][A-Za-z ]*)\((\d+) min\)$")                                       # a dissolution attribute such as "Dissolution (15 min)": group 1 = the name, group 2 = the minutes
-LIMIT_DIRECTION, ATTRIBUTE, CONDITION, CONDITION_ORDER = "LIMIT_DIRECTION", "ATTRIBUTE", "CONDITION", "CONDITION_ORDER"
+LIMIT_DIRECTION, ATTRIBUTE, CONDITION, CONDITION_ORDER, MISSING_FIELD = "LIMIT_DIRECTION", "ATTRIBUTE", "CONDITION", "CONDITION_ORDER", "MISSING_FIELD"
 
 
 def check_highlight(highlight, cell, expected, fact_id, fact=None):
@@ -95,6 +95,8 @@ def check_highlight(highlight, cell, expected, fact_id, fact=None):
     elif highlight == "limit":
         m = LIMIT_WORDS.match(cell)
         kind = str(fact.get("limit_kind") or "").strip()
+        if fact and not kind:                                      # T-095: a fact row that does not say if its limit is a floor or a ceiling cannot be checked: fail closed
+            return CHECK_FAILED, f"{MISSING_FIELD}: the fact has no limit_kind, so the cell's limit word cannot be compared"
         if kind:
             want = KIND_DIRECTION.get(kind.upper())
             said = WORD_DIRECTION.get(m.group(1).lower().rstrip(".")) if m else None
@@ -108,7 +110,10 @@ def check_highlight(highlight, cell, expected, fact_id, fact=None):
             return CHECK_FAILED, "the condition cell cannot be read as a temperature range"
         if Decimal(m.group(1)) > Decimal(m.group(2)):
             return CHECK_FAILED, f"{CONDITION_ORDER}: the range in the cell runs from a higher to a lower temperature"
-        fm = TEMP_CELL.match(str(fact.get("condition") or "").strip())
+        stored_condition = str(fact.get("condition") or "").strip() or (fact_id.split("|")[1] if fact and fact_id.count("|") >= 3 else "")      # the fact's own condition, else the one inside its id
+        if fact and not stored_condition:                          # T-095: no condition at all for the fact: fail closed
+            return CHECK_FAILED, f"{MISSING_FIELD}: the fact has no condition, so the cell's condition label cannot be compared"
+        fm = TEMP_CELL.match(stored_condition)
         label = (fm.group(3) or "") if fm else ""
         if label and (m.group(3) or "") != label:
             return CHECK_FAILED, f"{CONDITION}: the cell says {m.group(3) or 'no condition word'}, the fact's condition is {label}"

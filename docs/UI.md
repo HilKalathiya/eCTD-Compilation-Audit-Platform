@@ -72,6 +72,9 @@ Other commands: `npm --prefix web run test` (Vitest), `npm --prefix web run buil
 
 The API allows cross-origin calls (CORS) only from `http://127.0.0.1:5173` and `http://localhost:5173` (GET, plus POST for the editor's draft check).
 
+## Review queue page (T-095)
+"Review queue" in an opened section starts a session (you type your user id). The list holds only items that need a human, riskiest first (the page sorts by the API's `risk`, nothing else). A normal item shows its value, Accept and Reject. A **blind** item shows only where to look (file, row/page) and an empty box: type the value from the source, "Check entry" asks the API, and Accept stays off until it matches. When every item has a decision, "Finish review" shows "Challenges caught n/m" (never which items). Endpoints and the risk table: docs/API.md. Vitest: queue sorted, blind field shows no value, wrong entry keeps Accept off, empty queue.
+
 ## Limits, said plainly
 - No login on the read calls (localhost only), same as the rest of the API.
 - Status reflects the newest run per section only; older runs are not listed.

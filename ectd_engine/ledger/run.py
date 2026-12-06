@@ -26,6 +26,8 @@ RENDER_MISMATCH = "RENDER_MISMATCH"
 GRAPH_MISMATCH = "GRAPH_MISMATCH"               # T-088: graph_snapshot.json is missing or no longer has the hash written at run time
 SIGN_FAILED = "SIGN_FAILED"                     # T-088: ledger event types for a refused password
 SIGN_LOCKED = "SIGN_LOCKED"
+REVIEW_ACCEPT, REVIEW_REJECT, REVIEW_BLIND, REVIEW_CHALLENGE_RESULT = "REVIEW_ACCEPT", "REVIEW_REJECT", "REVIEW_BLIND", "REVIEW_CHALLENGE_RESULT"     # T-095: the review queue's events (they carry a run_id but are not steps of the run)
+REVIEW_EVENTS = (REVIEW_ACCEPT, REVIEW_REJECT, REVIEW_BLIND, REVIEW_CHALLENGE_RESULT)
 TRACE_MISSING = "TRACE_MISSING"                # the run says it was traced but the TRACE row or trace.jsonl is gone
 TRACE_MISMATCH = "TRACE_MISMATCH"               # trace.jsonl no longer has the hash written at run time
 TRACE_COUNT_MISMATCH = "TRACE_COUNT_MISMATCH"   # hash fits but the span count (or writer-call span count) does not
@@ -249,7 +251,7 @@ def verify_run(conn, key, run_id, table=core.DEFAULT_TABLE, anchors_dir=None, pr
             return bad(ends[0][0], RUN_EVENT_MISSING, f"run {run_id} has no {name} event")
     order = []
     for _, kind, _ in events:
-        if kind not in ("HUMAN_ACTION", "SIGNATURE", SIGN_FAILED, SIGN_LOCKED) and (not order or order[-1] != kind or kind != "WRITER_CALL"):
+        if kind not in ("HUMAN_ACTION", "SIGNATURE", SIGN_FAILED, SIGN_LOCKED) + REVIEW_EVENTS and (not order or order[-1] != kind or kind != "WRITER_CALL"):
             order.append(kind)
     traces = [e for e in events if e[1] == "TRACE"]
     if len(traces) > 1 or (traces and order[-2:-1] != ["TRACE"]):    # at most one TRACE, right before RUN_END

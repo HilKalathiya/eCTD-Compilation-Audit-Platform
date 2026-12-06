@@ -137,3 +137,34 @@ export interface DossierResponse {
   dossier: DossierNode[];
   note: string;
 }
+
+// ---- the review queue (POST /review/{run}/session). Risk, order, blind entry and the wrong "challenge" values are all decided by the API; the page only shows and sorts by `risk`. ----
+export interface ReviewItem {
+  item_id: string;
+  fact_id: string | null;
+  kind: "fact" | "number";
+  label: string;
+  unit: string;
+  value: string | null; // null for a blind item: the page never gets the system's value
+  reasons: string[];
+  risk: string; // an integer written as text
+  blind: boolean;
+  location: { file: string; locator: string; page: string };
+  decision: "accept" | "reject" | null;
+}
+
+export interface ReviewSession {
+  run_id: string;
+  session_id: string;
+  items: ReviewItem[];
+  count: string;
+  note: string;
+}
+
+export interface ReviewSummary {
+  caught: string;
+  total: string;
+  challenges: string; // "n/m"
+  accepted: string;
+  rejected: string;
+}

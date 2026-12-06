@@ -52,6 +52,28 @@ Signing is not blocked by the content rules beyond `verify --run` (full rules co
 
 T-088 planted cases (`tests/test_api_t088.py`): sign a FAILED run, an unfinished run, an old hash, a docx edited after the run, a deleted docx, a changed graph snapshot: all 409, no row. 5 wrong passwords then the right one: 423, with 5 `SIGN_FAILED` + 1 `SIGN_LOCKED` rows. A 5000-character password: 400, nothing hashed, nothing written. A CRLF-converted `graph_snapshot.json`: `verify --run` gives `GRAPH_MISMATCH`.
 
+## Review queue (T-095)
+A review **session** is kept in server memory (lost when the server restarts). All logic is in `ectd_engine/api/review.py`; the page only sorts and shows.
+
+| Call | What it does |
+|---|---|
+| `POST /review/{run}/session` `{user_id}` | builds the queue and picks the hidden challenge items; answers `session_id`, `items`, `count` |
+| `GET /review/{run}/queue?session_id=` | the same items again (values as the session first showed them) |
+| `POST /review/{run}/blind` `{session_id,item_id,typed}` | `{match, tries_left}`; compared as a string with the fact's value; the right value is never returned; 3 wrong tries lock the item (423 `BLIND_LOCKED`) |
+| `POST /review/{run}/accept` / `reject` `{session_id,item_id}` | a blind item is accepted only after a matching entry (409 `BLIND_REQUIRED`) |
+| `POST /review/{run}/finish` `{session_id}` | only when every item has a decision (409 `UNDECIDED_ITEMS`); answers `challenges` "n/m" |
+| `GET /review/{run}/summary?session_id=` | the same summary, only after finish (409 `SESSION_OPEN`) |
+
+**Queue items** (only what needs a human; empty when everything is green): a chip that is not VERIFIED (MISMATCH, UNTRACED, STALE, HUMAN_REVIEW), a highlight with `CHECK_FAILED` (or a source that cannot be shown), a value outside its limit (OOS), within 5% of a limit (NEAR_LIMIT; Decimal, 4 of 80 = exactly 5% counts), or a fact marked extrapolated (`extrapolated = yes`, or "extrapolat" in its definition/attribute: no store has a field for it yet).
+
+**Risk** = sum of integer weights per reason: MISMATCH 100, UNTRACED 90, OOS 85, CHECK_FAILED 80, STALE 70, HUMAN_REVIEW 60, EXTRAPOLATED 50, DRAFT_UNCHECKED 40, NEAR_LIMIT 30. Items are sorted by risk (high first), ties by item id. **Blind** = a fact item with risk >= 80: the answer holds its `location` (file, locator, page) and `value: null`.
+
+**Challenges:** per session the server picks up to 3 non-blind fact items (never a blind one) and shows a deliberately wrong value from a perturbation table (last digit +1, first two digits swapped, decimal point moved). The marker is a random token kept only in the server's memory: it is in no response, ledger row or log line (tested), and a challenge item has exactly the same JSON keys as any other. Accepting a challenge fails it; rejecting it catches it. The summary says only "caught n/m".
+
+**Ledger rows** (run id in the payload; they are not steps of the run, so `verify --run` ignores them like signatures): `REVIEW_BLIND` {fact_id, match, typed}, `REVIEW_ACCEPT` / `REVIEW_REJECT` {item_id, fact_id}, `REVIEW_CHALLENGE_RESULT` {session_id, caught, total}. A row never says whether an item was a challenge. Actor = the user id typed at session start (no password: signing is unchanged and still re-checks the password).
+
+Fold-in: a highlight check whose fact row has no `limit_kind` (limit cell) or no condition (condition cell) is `CHECK_FAILED` with reason `MISSING_FIELD`.
+
 ## Limits, said plainly
 - Local demo. No identity provider, no session policy (the lock-out above is the only guessing protection; the 127.0.0.1 binding is the other), no password reset, no roles (anyone with a user may sign any meaning).
 - The read endpoints need no login (localhost only).

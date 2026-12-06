@@ -16,9 +16,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field, ValidationError
 
-from ectd_engine.api import dossier, evidence, section_doc, users
+from ectd_engine.api import dossier, evidence, review, section_doc, users
 from ectd_engine.ledger import core
 from ectd_engine.ledger import run as ledger_run
+from ectd_engine.summary import crosscheck as X
 
 log = logging.getLogger("ectd_engine.api")
 NOT_LOCAL_NOTE = "local demo, not a validated Part 11 system"
@@ -42,6 +43,7 @@ class Settings:
     current_facts: Optional[Callable[[], Any]] = None  # T-090: the fact store as it is NOW (for the STALE chip state); tests set it, default = CSV + specification store
     spec_csv: Optional[Path] = None                    # T-092: the specification CSV the evidence panel may show (default data/specs/lek_spec.csv)
     evidence_pdfs: Optional[dict] = None               # T-092: {pdf id: (path, expected sha256)}; default = the guideline PDFs listed in SOURCES.md
+    review_store: Optional[Any] = None                 # T-095: the review sessions (server memory; holds the secret challenge tokens); default = a new review.ReviewStore()
 
     def clock(self):
         return self.now() if self.now else datetime.now(timezone.utc)
@@ -82,6 +84,22 @@ class DraftRequest(BaseModel):
     """Body of POST /sections/{run_id}/draft-text. dry_run=true only checks (the editor asks while you type); false also saves a new draft file."""
     blocks: List[DraftBlock] = Field(max_length=section_doc.MAX_BLOCKS)
     dry_run: bool = False
+
+
+class ReviewStart(BaseModel):
+    """Body of POST /review/{run_id}/session."""
+    user_id: str = Field(max_length=40)
+
+
+class ReviewCall(BaseModel):
+    """Body of the review calls that name one item. `typed` is only used by /blind."""
+    session_id: str = Field(max_length=64)
+    item_id: str = Field(max_length=400)
+    typed: Optional[str] = Field(default=None, max_length=100)
+
+
+class ReviewFinish(BaseModel):
+    session_id: str = Field(max_length=64)
 
 
 def s(value):
@@ -426,6 +444,112 @@ def create_app(settings=None):
         if hashlib.sha256(data).hexdigest() != found[1]:
             raise HTTPException(409, detail={"code": evidence.SOURCE_CHANGED, "message": "the source PDF has changed since it was recorded (sha256 differs)"})
         return Response(content=data, media_type="application/pdf")
+
+    # ---------- T-095: the review queue (by exception, risk-ranked, blind entry, hidden challenge items) ----------
+    store = cfg.review_store or review.ReviewStore()
+
+    def review_run(run_id):
+        if not _SAFE_ID.match(run_id):
+            raise HTTPException(400, "run id has characters that are not allowed")
+
+    def review_fail(e):
+        return HTTPException(e.status, detail={"code": e.code, "message": e.message})
+
+    def review_check(rows):
+        """check_of for review.build_queue: the T-093 highlight check of one fact ('PASS' | 'CHECK_FAILED'), or None when the fact has no row to show."""
+        def check_of(fid):
+            row, column = rows.get(fid), None
+            if row is None:
+                picked = evidence.resolve_stat(fid, rows)
+                if picked is None:
+                    return None
+                row, column = picked
+            stat = column and X._graph_fact(rows, fid)
+            return evidence.describe(fid, row, evidence_files(), evidence_pdfs(), rows.get, column, stat[0] if stat else None).get("check")
+        return check_of
+
+    def review_log(run_id, user_id, event_type, payload):
+        conn = cfg.connect()
+        try:
+            core.append(conn, key(), user_id, event_type, {"run_id": run_id, **payload}, cfg.table)
+        finally:
+            conn.close()
+
+    @app.post("/review/{run_id}/session")
+    def post_review_session(run_id: str, req: ReviewStart):
+        review_run(run_id)
+        if not _SAFE_ID.match(req.user_id):
+            raise HTTPException(400, "user id has characters that are not allowed")
+        _evs, _rdir, doc, snapshot, _cur = run_doc(run_id)
+        items = review.build_queue(doc["blocks"], snapshot, review_check(snapshot))
+        sid = store.start(run_id, req.user_id, items)
+        log.info("review session started: run %s, %s items", run_id, len(items))
+        return {"run_id": run_id, "session_id": sid, "items": store.public_items(sid, run_id), "count": str(len(items)), "note": NOT_LOCAL_NOTE}
+
+    @app.get("/review/{run_id}/queue")
+    def get_review_queue(run_id: str, session_id: str):
+        review_run(run_id)
+        try:
+            items = store.public_items(session_id, run_id)
+        except review.ReviewError as e:
+            raise review_fail(e)
+        return {"run_id": run_id, "items": items, "count": str(len(items)), "note": NOT_LOCAL_NOTE}
+
+    @app.post("/review/{run_id}/blind")
+    def post_review_blind(run_id: str, req: ReviewCall):
+        review_run(run_id)
+        if req.typed is None:
+            raise HTTPException(400, "typed is required")
+        try:
+            sess = store.get(req.session_id, run_id)
+            item = store._item(sess, req.item_id)
+            if not item["fact_id"]:
+                raise review.ReviewError(409, "NOT_BLIND", "this item is not a blind-entry item")
+            g = X._graph_fact(fact_rows(run_id), item["fact_id"])
+            if g is None:
+                raise review.ReviewError(409, "NO_FACT", "the fact is not in the fact store of this run")
+            match, left = store.blind(req.session_id, run_id, req.item_id, req.typed, g[0])
+        except review.ReviewError as e:
+            raise review_fail(e)
+        review_log(run_id, sess["user_id"], ledger_run.REVIEW_BLIND, {"fact_id": item["fact_id"], "match": match, "typed": req.typed.strip()[:100]})
+        return {"match": match, "tries_left": str(left)}
+
+    def decide(run_id, req, action, event_type):
+        review_run(run_id)
+        try:
+            sess = store.get(req.session_id, run_id)
+            item = store.decide(req.session_id, run_id, req.item_id, action)
+        except review.ReviewError as e:
+            raise review_fail(e)
+        review_log(run_id, sess["user_id"], event_type, {"item_id": item["item_id"], "fact_id": item["fact_id"]})
+        return {"decided": action}
+
+    @app.post("/review/{run_id}/accept")
+    def post_review_accept(run_id: str, req: ReviewCall):
+        return decide(run_id, req, "accept", ledger_run.REVIEW_ACCEPT)
+
+    @app.post("/review/{run_id}/reject")
+    def post_review_reject(run_id: str, req: ReviewCall):
+        return decide(run_id, req, "reject", ledger_run.REVIEW_REJECT)
+
+    @app.post("/review/{run_id}/finish")
+    def post_review_finish(run_id: str, req: ReviewFinish):
+        review_run(run_id)
+        try:
+            sess = store.get(req.session_id, run_id)
+            out = store.finish(req.session_id, run_id)
+        except review.ReviewError as e:
+            raise review_fail(e)
+        review_log(run_id, sess["user_id"], ledger_run.REVIEW_CHALLENGE_RESULT, {"session_id": req.session_id, "caught": int(out["caught"]), "total": int(out["total"])})
+        return out
+
+    @app.get("/review/{run_id}/summary")
+    def get_review_summary(run_id: str, session_id: str):
+        review_run(run_id)
+        try:
+            return store.summary(session_id, run_id)
+        except review.ReviewError as e:
+            raise review_fail(e)
 
     @app.get("/verdicts/{run_id}")
     def get_verdicts(run_id: str):

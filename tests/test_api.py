@@ -328,7 +328,8 @@ class UsersAndServer(ApiBase):
     def test_no_endpoint_creates_users(self):
         paths = {(m, r.path) for r in create_app(self.settings).routes for m in getattr(r, "methods", set())}
         self.assertFalse([p for p in paths if "user" in p[1].lower()])
-        self.assertEqual({p for p in paths if p[0] == "POST"}, {("POST", "/sign"), ("POST", "/sections/{run_id}/draft-text")})     # T-090 added the draft check; still an exact list
+        self.assertEqual({p for p in paths if p[0] == "POST"}, {("POST", "/sign"), ("POST", "/sections/{run_id}/draft-text"), ("POST", "/review/{run_id}/session"), ("POST", "/review/{run_id}/blind"),
+                                                      ("POST", "/review/{run_id}/accept"), ("POST", "/review/{run_id}/reject"), ("POST", "/review/{run_id}/finish")})     # T-090 added the draft check, T-095 the review calls; still an exact list
 
     def test_cli_has_no_password_option_and_serve_binds_to_localhost_only(self):
         with self.assertRaises(SystemExit):
