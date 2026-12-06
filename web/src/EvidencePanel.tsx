@@ -60,6 +60,11 @@ export function EvidencePanel({ runId, chip, onClose, onUseSource, busy }: Props
         </p>
       )}
       {factId && load.kind === "ready" && <Source evidence={load.evidence} />}
+      {factId && load.kind === "ready" && load.evidence.kind !== "none" && load.evidence.check && (
+        <p data-testid="highlight-check" data-check={load.evidence.check}>
+          Highlight check: <strong>{load.evidence.check === "PASS" ? "passed" : "FAILED"}</strong> {load.evidence.check_reason ? `– ${load.evidence.check_reason}` : ""}
+        </p>
+      )}
       {chip.state === "MISMATCH" && factId && onUseSource && (
         <p>
           <button type="button" onClick={() => onUseSource(factId)} disabled={busy}>

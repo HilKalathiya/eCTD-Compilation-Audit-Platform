@@ -9,7 +9,7 @@ import { EvidencePanel } from "./EvidencePanel";
 import { BlockKind, FactChip, STATE_COLOR, UntracedMarks, untracedKey } from "./FactChip";
 import type { ChipState, DocBlock, DraftBlock, DraftPart, DraftVerdict, PanelChip, SectionDoc } from "./types";
 
-const STATES: ChipState[] = ["VERIFIED", "MISMATCH", "UNTRACED", "STALE", "HUMAN_REVIEW"];
+const STATES: ChipState[] = ["VERIFIED", "MISMATCH", "UNTRACED", "STALE", "HUMAN_REVIEW", "DRAFT_UNCHECKED"];
 
 export function toDoc(blocks: DocBlock[]): JSONContent {
   return {

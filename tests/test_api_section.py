@@ -52,7 +52,7 @@ class ChipStates(SectionBase):
         self.assertEqual([c["state"] for c in chips(d)], ["VERIFIED"] * 3)
         self.assertEqual([(c["fact_id"], c["value"], c["unit"], c["label"]) for c in chips(d)],
                          [(F1, "36", "months", "shelf"), (F2, "20", "C", "st_low"), (F3, "25", "C", "st_high")])
-        self.assertEqual(d["checklist"]["chips"], {"VERIFIED": "3", "MISMATCH": "0", "UNTRACED": "0", "STALE": "0", "HUMAN_REVIEW": "0"})
+        self.assertEqual(d["checklist"]["chips"], {"VERIFIED": "3", "MISMATCH": "0", "UNTRACED": "0", "STALE": "0", "HUMAN_REVIEW": "0", "DRAFT_UNCHECKED": "0"})
 
     def test_mismatch_when_the_text_differs_from_the_fact_store(self):
         self.put(HTML.replace(f'data-src="{F1}">36', f'data-src="{F1}">35'), trace=[("html", "35", F1, "MATCH")] + TRACE_OK[1:])
@@ -359,7 +359,7 @@ class FixAndFoldIns(SectionBase):
     def post_raw(self, raw, run_id=None):
         return self.client.post(f"/sections/{run_id or self.run_id}/draft-text", content=raw, headers={"Content-Type": "application/json"})
 
-    def test_fix_click_saves_a_new_draft_where_the_mismatch_chip_is_verified(self):
+    def test_fix_click_saves_a_new_draft_where_the_mismatch_chip_is_unchecked_not_green(self):
         self.put(HTML.replace(f'data-src="{F1}">36', f'data-src="{F1}">35'), trace=[("html", "35", F1, "MATCH")] + TRACE_OK[1:])
         self.assertEqual(self.states(), ["MISMATCH", "VERIFIED", "VERIFIED"])             # the run shows 35, the store holds 36
         sent = {"blocks": GOOD, "dry_run": False}                                          # the click sends the same chips: fact ids only
@@ -367,7 +367,7 @@ class FixAndFoldIns(SectionBase):
             for p in b["parts"]:
                 self.assertEqual(set(p), {"t", "text"} if p["t"] == "text" else {"t", "fact_id"})
         j = self.client.post(f"/sections/{self.run_id}/draft-text", json=sent).json()
-        self.assertEqual([(c["fact_id"], c["value"], c["state"]) for c in j["chips"]], [(F1, "36", "VERIFIED"), (F2, "20", "VERIFIED"), (F3, "25", "VERIFIED")])
+        self.assertEqual([(c["fact_id"], c["value"], c["state"]) for c in j["chips"]], [(F1, "36", "DRAFT_UNCHECKED"), (F2, "20", "VERIFIED"), (F3, "25", "VERIFIED")])   # T-093: the run's cross-check saw 35, never 36
         folder = self.tmp / j["saved_folder"]
         text = (folder / "draft_text.txt").read_text(encoding="utf-8")
         self.assertIn(f"[[{F1}]]", text)
@@ -380,7 +380,31 @@ class FixAndFoldIns(SectionBase):
         blocks = [{"id": "a", "type": "paragraph", "parts": parts((F1,), (F2,), ("nope",))}]
         got = {c["fact_id"]: c["state"] for c in section_doc.draft_chips(blocks, snap, {**FACTS, F1: fact(F1, "24", "months")}, {F2})}
         self.assertEqual(got, {F1: "STALE", F2: "HUMAN_REVIEW", "nope": "MISMATCH"})
-        self.assertEqual([c["state"] for c in section_doc.draft_chips(blocks[:1], snap, None, set())][:2], ["VERIFIED", "VERIFIED"])
+        trace = section_doc.read_trace(self.render)
+        self.assertEqual([c["state"] for c in section_doc.draft_chips(blocks[:1], snap, None, set(), trace)][:2], ["VERIFIED", "VERIFIED"])
+
+    def draft_states(self, trace):
+        self.put(trace=trace)
+        blocks = [{"id": "a", "type": "paragraph", "parts": parts((F1,))}]
+        return [c["state"] for c in section_doc.draft_chips(blocks, FACTS, FACTS, set(), section_doc.read_trace(self.render))]
+
+    def test_t093_a_fixed_chip_is_verified_only_with_a_crosscheck_pass_row(self):
+        """Planted (each can fail): FAIL row -> MISMATCH; no row -> DRAFT_UNCHECKED; PASS (MATCH) row -> VERIFIED; a row for another number is no row."""
+        self.assertEqual(self.draft_states([("html", "36", F1, "FAIL")]), ["MISMATCH"])
+        self.assertEqual(self.draft_states([("html", "20", F2, "MATCH")]), ["DRAFT_UNCHECKED"])
+        self.assertEqual(self.draft_states([("html", "36", F1, "MATCH")]), ["VERIFIED"])
+        self.assertEqual(self.draft_states([("html", "35", F1, "MATCH")]), ["DRAFT_UNCHECKED"])
+        self.assertEqual(self.draft_states([("html", "35", F1, "FAIL"), ("html", "36", F1, "MATCH")]), ["MISMATCH"])
+        self.assertEqual(section_doc.draft_chips([{"id": "a", "type": "paragraph", "parts": parts((F1,))}], FACTS, None, set())[0]["state"], "DRAFT_UNCHECKED")   # no trace at all
+
+    def test_t093_over_the_api_unchecked_is_amber_and_listed_in_the_checklist(self):
+        self.put(trace=TRACE_OK[1:])
+        j = self.client.post(f"/sections/{self.run_id}/draft-text", json={"blocks": GOOD, "dry_run": True}).json()
+        self.assertEqual([c["state"] for c in j["chips"]], ["DRAFT_UNCHECKED", "VERIFIED", "VERIFIED"])
+        self.assertIn("DRAFT_UNCHECKED", section_doc.STATES)
+        self.put(trace=[("html", "36", F1, "MATCH"), ("html", "20", F2, "FAIL"), ("html", "25", F3, "MATCH")])
+        j = self.client.post(f"/sections/{self.run_id}/draft-text", json={"blocks": GOOD, "dry_run": True}).json()
+        self.assertEqual([c["state"] for c in j["chips"]], ["VERIFIED", "MISMATCH", "VERIFIED"])
 
     def test_typed_chip_token_is_400(self):
         for text in ("see [[SECRETWORD]] here", "SECRETWORD ]]", "[["):

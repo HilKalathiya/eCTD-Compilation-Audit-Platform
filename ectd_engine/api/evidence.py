@@ -72,6 +72,41 @@ def values_equal(cell, value_text):
         return None
 
 
+PASS, CHECK_FAILED = "PASS", "CHECK_FAILED"
+LIMIT_WORDS = re.compile(r"^(?:NLT\.?|NMT\.?|not less than|not more than)\s+(.*)$", re.IGNORECASE)     # the ONLY words that may stand in front of a limit number (an allowlist)
+TEMP_CELL = re.compile(r"^(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?)C(?: [A-Za-z]+)?$")                         # a storage condition such as "20-25C CRT" (whole cell, nothing left over)
+TIME_CELL = re.compile(r"^[A-Za-z][A-Za-z ]*\((\d+) min\)$")                                         # a dissolution attribute such as "Dissolution (15 min)"
+
+
+def check_highlight(highlight, cell, expected, fact_id):
+    """(PASS | CHECK_FAILED, reason): does the highlighted cell really say the fact's value? Never None: a cell that cannot be read is CHECK_FAILED.
+    value cell = string-equal; limit cell = string-equal after dropping ONE allowlisted limit word; condition / attribute cell = a whole-cell regex that must yield exactly the value."""
+    cell, expected = (cell or "").strip(), (expected or "").strip()
+    if not expected:
+        return CHECK_FAILED, "the fact has no value to compare"
+    if highlight == "value":
+        got = cell
+    elif highlight == "limit":
+        m = LIMIT_WORDS.match(cell)
+        got = m.group(1).strip() if m else cell
+    elif highlight == "condition":
+        m = TEMP_CELL.match(cell)
+        end = fact_id.split("|")[-2] if fact_id.count("|") >= 2 else ""
+        if not m or end not in ("storage_low", "storage_high"):
+            return CHECK_FAILED, "the condition cell cannot be read as a temperature range"
+        got = m.group(1 if end == "storage_low" else 2)
+    elif highlight == "attribute":
+        m = TIME_CELL.match(cell)
+        if not m:
+            return CHECK_FAILED, "the attribute cell cannot be read as a time point"
+        got = m.group(1)
+    else:
+        return CHECK_FAILED, "this column has no check"
+    if got == expected:
+        return PASS, "the cell says the fact's value"
+    return CHECK_FAILED, "the cell says something other than the fact's value"
+
+
 def check_csv_version(path, doc_version):
     """SOURCE_CHANGED when the file's sha256 does not start with the one in the fact's doc_version."""
     m = SHA_IN_VERSION.search(doc_version or "")
@@ -101,9 +136,10 @@ def resolve_stat(fact_id, rows):
     return (min if which == "min" else max)(grp, key=lambda r: Decimal(r["value_text"])), "value"
 
 
-def describe(fact_id, row, files, pdfs, lookup, column=None):
+def describe(fact_id, row, files, pdfs, lookup, column=None, expected=None):
     """The source of one fact as a dict of strings. `files` = {csv name: Path} (the allowlist), `pdfs` = {id: (path, expected sha)}, `lookup(fact_id)` = a fact row or None.
-    `column` = the column to highlight when the caller knows it (a STAT fact); else 'limit' for a limit read from the limit column, else 'value'."""
+    `column` = the column to highlight when the caller knows it (a STAT fact); else 'limit' for a limit read from the limit column, else 'value'.
+    `expected` = the chip's value when it is not the row's own (a STAT fact); every csv_row / pdf answer carries `check` (PASS | CHECK_FAILED) and `check_reason`."""
     doc, loc, version = str(row.get("doc_id") or ""), str(row.get("locator") or ""), str(row.get("doc_version") or "")
     base = {"fact_id": fact_id, "file": doc, "doc_version": version, "locator": loc, "definition": str(row.get("definition") or "")}
     if doc in files:
@@ -134,14 +170,12 @@ def describe(fact_id, row, files, pdfs, lookup, column=None):
         if highlight not in header:
             raise EvidenceError(404, NO_SOURCE, "the source file has no such column")
         cell = cells[header.index(highlight)] if header.index(highlight) < len(cells) else ""
-        compare = cell
-        kind = str(row.get("limit_kind") or "")
-        if highlight == "limit" and kind and cell.startswith(kind + " "):    # the limit column reads 'NMT 0.50': the limit kind is a word in front of the number, nothing else is dropped
-            compare = cell[len(kind) + 1:]
-        equal = values_equal(compare, row.get("value_text")) if highlight in ("value", "limit") else None
+        want = row.get("value_text") if expected is None else expected
+        verdict, why = check_highlight(highlight, cell, str(want if want is not None else ""), fact_id)
+        equal = (verdict == PASS) if highlight in ("value", "limit") else None
         return {**base, "kind": "csv_row", "row": str(n), "header": list(header), "cells": [c for c in cells], "highlight": highlight,
                 "highlight_index": str(header.index(highlight)), "cell_text": cell, "derived_from": derived_from,
-                "cell_equals_fact": None if equal is None else ("true" if equal else "false")}
+                "cell_equals_fact": None if equal is None else ("true" if equal else "false"), "check": verdict, "check_reason": why}
     if doc in pdfs:
         path, want = pdfs[doc]
         m = PAGE_LOC.match(loc)
@@ -151,5 +185,6 @@ def describe(fact_id, row, files, pdfs, lookup, column=None):
             raise EvidenceError(404, NO_SOURCE, "the source file is not there")
         if sha_of(path) != want:
             raise EvidenceError(409, SOURCE_CHANGED, "the source PDF has changed since it was recorded in SOURCES.md (sha256 differs)")
-        return {**base, "kind": "pdf", "file_id": doc, "page": m.group(1), "box": parse_box(row.get("bbox"))}
+        return {**base, "kind": "pdf", "file_id": doc, "page": m.group(1), "box": parse_box(row.get("bbox")), "check": PASS,
+                "check_reason": "the PDF is the recorded file (sha256 equal) and the fact stores this page"}
     return {**base, "kind": "none", "reason": "this source is not on the list of files that can be shown"}

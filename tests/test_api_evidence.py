@@ -13,10 +13,11 @@ from tests.test_api import ApiBase
 
 REPO = Path(__file__).resolve().parent.parent
 HEAD = "condition,month,attribute,value,unit,limit,source\n"
-ROWS = ["25C/60%RH,36,assay,98.5,%,,FDA ChemR 215341 p.5\n", "25C/60%RH,36,expiry_period_proposed,36,months,,FDA ChemR 215341 p.5\n",
+ROWS = ["25C/60%RH,36,assay,98.5,%,,FDA ChemR 215341 p.5\n", "20-25C CRT,36,expiry_period_proposed,36,months,,FDA ChemR 215341 p.5\n",
         "25C/60%RH,36,dissolution,96.00,% dissolved,NLT 80,DEMO p.5\n", "25C/60%RH,24,dissolution,91.00,% dissolved,NLT 80,DEMO p.5\n"]
 FID_L, FID_S = "M23-SPEC-LEK-dissolution_av", "M23-STAT|25C/60%RH|dissolution|min"
 FID_A, FID_B, FID_D = "M23-P8|25C/60%RH|assay|36", "M23-P8|25C/60%RH|expiry_period_proposed|36", "M23-P8|25C/60%RH|storage_low|36"
+FID_H = "M23-P8|25C/60%RH|storage_high|36"
 
 
 def tiny_pdf():
@@ -37,6 +38,8 @@ def check_opens_source(test, client, fact_id, run_id=None):
     test.assertEqual(r.status_code, 200, f"{fact_id}: {r.text[:200]}")
     j = r.json()
     test.assertIn(j["kind"], ("csv_row", "pdf"), f"{fact_id}: {j}")
+    test.assertIsNotNone(j.get("check"), f"{fact_id}: a highlight must carry a check result, never null")      # T-093
+    test.assertEqual(j["check"], "PASS", f"{fact_id}: {j.get('check_reason')} (cell {j.get('cell_text')!r})")
     if j["kind"] == "csv_row":
         test.assertEqual(j["cells"][int(j["highlight_index"])], j["cell_text"])
         if j["highlight"] in ("value", "limit"):
@@ -65,7 +68,8 @@ class EvidenceBase(ApiBase):
         facts = {
             FID_A: {**base, "fact_id": FID_A, "value_text": "98.5", "unit": "%", "locator": "row=2", "page": "5"},
             FID_B: {**base, "fact_id": FID_B, "value_text": "36", "unit": "months", "locator": "row=3", "page": "5"},
-            FID_D: {**base, "fact_id": FID_D, "value_text": "25", "unit": "C", "locator": "typed=page=5", "page": "5", "derived": "yes"},
+            FID_D: {**base, "fact_id": FID_D, "value_text": "20", "unit": "C", "locator": "typed=page=5", "page": "5", "derived": "yes"},
+            FID_H: {**base, "fact_id": FID_H, "value_text": "25", "unit": "C", "locator": "typed=page=5", "page": "5", "derived": "yes"},
             "PDFF": {"fact_id": "PDFF", "value_text": "0.15", "unit": "%", "doc_id": "TESTPDF", "doc_version": "Step 4 2006-06-02", "locator": "typed=page=1", "page": "1"},
             "PDFB": {"fact_id": "PDFB", "value_text": "0.15", "unit": "%", "doc_id": "TESTPDF", "doc_version": "x", "locator": "typed=page=1", "bbox": "10,20,30.5,40"},
             FID_L: {**base, "fact_id": FID_L, "value_text": "80", "unit": "% dissolved", "locator": "row=4", "family": "spec", "basis": "csv limit column", "limit_kind": "NLT"},
@@ -105,6 +109,72 @@ class CsvSource(EvidenceBase):
         self.assertEqual((j["row"], j["cell_text"], j["derived_from"]), ("5", "91.00", "D24"))
         self.assertEqual(check_opens_source(self, self.client, FID_S.replace("min", "max"), self.run_id)["row"], "4")
         self.assertEqual(self.get("M23-STAT|25C/60%RH|nothing|max").status_code, 404)
+
+    def check_of(self, fid, run=True):
+        j = self.get(fid, run).json()
+        self.assertIn(j["check"], ("PASS", "CHECK_FAILED"), j)            # never null
+        return j["check"], j
+
+    def edit_row(self, n, old, new):
+        lines = self.src.read_text(encoding="utf-8").split("\n")
+        lines[n - 1] = lines[n - 1].replace(old, new)
+        self.src.write_text("\n".join(lines), encoding="utf-8", newline="\n")
+        self.write_snapshot()                                              # the new file hash goes into the facts: only the cell text differs
+
+    def test_t093_every_highlight_kind_has_a_check_that_passes_on_good_data(self):
+        for fid in (FID_A, FID_D, FID_H, FID_L, FID_S, "PDFF"):
+            self.assertEqual(self.check_of(fid)[0], "PASS", fid)
+        self.assertEqual(self.check_of(FID_D)[1]["highlight"], "condition")
+        self.assertEqual(self.check_of(FID_B)[0], "PASS")
+
+    def test_t093_condition_cell_parse_can_fail(self):
+        """The cell parser itself: whole-cell match, yields exactly the chip's end of the range."""
+        c = evidence.check_highlight
+        self.assertEqual(c("condition", "20-25C CRT", "20", "M23-P8|20-25C CRT|storage_low|36")[0], "PASS")
+        self.assertEqual(c("condition", "20-25C CRT", "25", "M23-P8|20-25C CRT|storage_high|36")[0], "PASS")
+        self.assertEqual(c("condition", "20-30C CRT", "25", "M23-P8|20-25C CRT|storage_high|36")[0], "CHECK_FAILED")
+        self.assertEqual(c("condition", "20-30C CRT", "20", "M23-P8|20-25C CRT|storage_low|36")[0], "PASS")
+        for odd in ("", "room temperature", "20-25C CRT and more words 5", "x20-25C CRT", "20-25C CRT; 20-25C CRT", "20-25 CRT"):
+            self.assertEqual(c("condition", odd, "20", "M23-P8|x|storage_low|36")[0], "CHECK_FAILED", odd)
+        self.assertEqual(c("condition", "20-25C CRT", "20", "M23-P8|x|expiry_period_proposed|36")[0], "CHECK_FAILED")     # not a low/high fact: unparseable, never null
+        self.assertEqual(c("attribute", "Dissolution (15 min)", "15", "M23-STAT|25C/60%RH|Dissolution (15 min)|timepoint")[0], "PASS")
+        self.assertEqual(c("attribute", "Dissolution (30 min)", "15", "x")[0], "CHECK_FAILED")
+        self.assertEqual(c("attribute", "Dissolution", "15", "x")[0], "CHECK_FAILED")
+        self.assertEqual(c("attribute", "Dissolution (15 min) extra", "15", "x")[0], "CHECK_FAILED")
+        self.assertEqual(c("nope", "1", "1", "x")[0], "CHECK_FAILED")
+
+    def test_t093_planted_limit_cells(self):
+        """'NLT 81' vs chip 80 fails; the unseen word 'min. 80' fails (allowlist); the pinned words pass."""
+        c = evidence.check_highlight
+        for cell in ("NLT 80", "NMT 80", "NLT. 80", "NMT. 80", "not less than 80", "Not More Than 80", "80"):
+            self.assertEqual(c("limit", cell, "80", "x")[0], "PASS", cell)
+        for cell in ("NLT 81", "min. 80", "minimum 80", "at least 80", "NLT 80.0", "NLTT 80", "NLT 80 %", ""):
+            self.assertEqual(c("limit", cell, "80", "x")[0], "CHECK_FAILED", cell)
+        self.assertEqual(c("value", " 98.5 ", "98.5", "x")[0], "PASS")
+        self.assertEqual(c("value", "98.50", "98.5", "x")[0], "CHECK_FAILED")                      # string-equal, not number-equal
+        self.assertEqual(c("value", "98.5", "", "x")[0], "CHECK_FAILED")
+
+    def test_t093_over_the_api_a_changed_limit_cell_and_condition_cell_fail(self):
+        self.edit_row(4, "NLT 80", "NLT 81")
+        self.assertEqual(self.check_of(FID_L)[0], "CHECK_FAILED")
+        self.edit_row(4, "NLT 81", "min. 80")
+        self.assertEqual(self.check_of(FID_L)[0], "CHECK_FAILED")
+        self.edit_row(4, "min. 80", "NLT 80")
+        self.assertEqual(self.check_of(FID_L)[0], "PASS")
+        self.assertEqual((self.check_of(FID_D)[0], self.check_of(FID_H)[0]), ("PASS", "PASS"))
+        self.edit_row(3, "20-25C CRT,36,expiry", "20-30C CRT,36,expiry")                             # the chip says 25, the cell now says 20-30C
+        self.assertEqual(self.check_of(FID_H)[0], "CHECK_FAILED")
+        self.assertEqual(self.check_of(FID_D)[0], "PASS")                                            # the low end is still 20: only the changed end fails
+        self.edit_row(3, "20-30C CRT,36,expiry", "twenty to thirty,36,expiry")                       # unparseable: CHECK_FAILED, never null
+        self.assertEqual((self.check_of(FID_D)[0], self.check_of(FID_H)[0]), ("CHECK_FAILED", "CHECK_FAILED"))
+
+    def test_t093_an_unknown_fact_id_is_echoed_for_at_most_64_characters(self):
+        long = "X" * 300
+        r = self.get(long)
+        self.assertEqual(r.status_code, 404)
+        self.assertIn("X" * 64, r.text)
+        self.assertNotIn("X" * 65, r.text)
+        self.assertNotIn("X" * 65, self.client.get(f"/facts/{long}?run_id={self.run_id}").text)
 
     def test_planted_wrong_row_number_makes_the_check_fail(self):
         """The same check that every chip passes must fire when a fact points at the wrong row."""
@@ -198,6 +268,7 @@ class EveryChipOpens(unittest.TestCase):
             except AssertionError as e:
                 failures.append(f"{fid}: {str(e)[:160]}")
         print(f"\nevery chip opens its source {len(ids) - len(failures)}/{len(ids)} (run folder {render.relative_to(REPO).parts[1]})")
+        print(f"highlight checks {len(ids) - len(failures)}/{len(ids)} PASS, {sum('a highlight must carry' in f for f in failures)} null")
         self.assertEqual(failures, [], f"{len(failures)} chip(s) did not open a source")
 
     def test_an_untraced_chip_has_no_source_to_ask_for(self):

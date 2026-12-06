@@ -10,8 +10,8 @@ from ectd_engine.summary import crosscheck as X
 from ectd_engine.validator.validator import FORBIDDEN
 
 MARK = "HUMAN REVIEW REQUIRED:"
-VERIFIED, MISMATCH, UNTRACED, STALE, HUMAN_REVIEW = "VERIFIED", "MISMATCH", "UNTRACED", "STALE", "HUMAN_REVIEW"
-STATES = (VERIFIED, MISMATCH, UNTRACED, STALE, HUMAN_REVIEW)
+VERIFIED, MISMATCH, UNTRACED, STALE, HUMAN_REVIEW, DRAFT_UNCHECKED = "VERIFIED", "MISMATCH", "UNTRACED", "STALE", "HUMAN_REVIEW", "DRAFT_UNCHECKED"
+STATES = (VERIFIED, MISMATCH, UNTRACED, STALE, HUMAN_REVIEW, DRAFT_UNCHECKED)
 LEAF = "⁣"                       # one invisible character stands for one chip in a block's text, so offsets match the editor (a chip is 1 position)
 MAX_BLOCKS, MAX_PART = 500, 20000     # size limits for an edited draft
 MAX_BODY, MAX_PARTS = 200 * 1024, 500  # T-091: a draft body may hold at most 200 KB and 500 parts (more = 413, before any processing)
@@ -266,10 +266,16 @@ def review_ids(doc_blocks):
     return {c["fact_id"] for b in doc_blocks if b["human_review"] for c in b["content"] if c["type"] == "chip" and c["fact_id"]}
 
 
-def draft_chips(blocks, snapshot, current, review):
+def draft_chips(blocks, snapshot, current, review, trace=None):
     """The chips of an edited draft in order, with the value READ FROM THE RUN'S FACT STORE (the page never sends one): [{fact_id, value, unit, state, reason}].
-    A chip is a pointer, so its value equals the store by construction. State: MISMATCH = not a fact of this run; STALE = the store of NOW holds another value;
-    HUMAN_REVIEW = the chip sits in the review route (never hidden by VERIFIED); else VERIFIED."""
+    A chip is a pointer, so its value equals the store by construction; that alone is NOT a check (T-093). `trace` = read_trace(run folder).
+    State: MISMATCH = not a fact of this run, or the run's cross-check has a FAIL row for it; STALE = the store of NOW holds another value;
+    HUMAN_REVIEW = the chip sits in the review route; DRAFT_UNCHECKED = the cross-check has no MATCH row for this fact and value;
+    VERIFIED only with a MATCH row (an independent second path) and nothing worse."""
+    trace = trace or {}
+    verdicts_of = {}
+    for (tf, _num), vs in trace.items():
+        verdicts_of.setdefault(tf, set()).update(vs)
     out = []
     for b in blocks:
         for p in b["parts"]:
@@ -285,12 +291,16 @@ def draft_chips(blocks, snapshot, current, review):
                 now = X._graph_fact(current, fid) if current else None
             except (KeyError, TypeError, ValueError):
                 now = None
-            if now is not None and now[0] != value:
+            if "FAIL" in verdicts_of.get(fid, set()):
+                state, reason = MISMATCH, "the cross-check failed this fact"
+            elif now is not None and now[0] != value:
                 state, reason = STALE, f"the fact store now holds {now[0]}; the run used {value}"
             elif fid in review:
                 state, reason = HUMAN_REVIEW, "this number sits in the human review route"
+            elif "MATCH" not in trace.get((fid, value), set()):
+                state, reason = DRAFT_UNCHECKED, "the value is read from the fact store, but the cross-check of the run did not trace this fact"
             else:
-                state, reason = VERIFIED, "the value is read from the fact store of the run"
+                state, reason = VERIFIED, "the value equals the fact store and the cross-check traced it"
             out.append({"fact_id": fid, "value": value, "unit": unit, "state": state, "reason": reason})
     return out
 

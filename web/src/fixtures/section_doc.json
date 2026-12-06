@@ -3,7 +3,7 @@
   "note": "local demo, not a validated Part 11 system",
   "checklist": {
     "gates": { "a": "pass", "b": "pass", "c": "fail" },
-    "chips": { "VERIFIED": "1", "MISMATCH": "1", "UNTRACED": "1", "STALE": "1", "HUMAN_REVIEW": "1" }
+    "chips": { "VERIFIED": "1", "MISMATCH": "1", "UNTRACED": "1", "STALE": "1", "HUMAN_REVIEW": "1", "DRAFT_UNCHECKED": "0" }
   },
   "blocks": [
     { "id": "b0", "type": "heading", "level": "1", "human_review": false, "linked_facts": [], "content": [{ "type": "text", "text": "Quality overall summary" }] },

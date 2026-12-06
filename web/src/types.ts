@@ -16,7 +16,7 @@ export interface DossierNode {
 }
 
 // ---- the section workspace (GET /sections/{run}/doc, POST /sections/{run}/draft-text). The state of every chip is decided by the API, never here. ----
-export type ChipState = "VERIFIED" | "MISMATCH" | "UNTRACED" | "STALE" | "HUMAN_REVIEW";
+export type ChipState = "VERIFIED" | "MISMATCH" | "UNTRACED" | "STALE" | "HUMAN_REVIEW" | "DRAFT_UNCHECKED";
 
 export interface DocText {
   type: "text";
@@ -92,6 +92,8 @@ export interface EvidenceCsv {
   highlight_index: string;
   cell_text: string;
   cell_equals_fact: "true" | "false" | null;
+  check?: "PASS" | "CHECK_FAILED"; // T-093: the API's own check of the lit cell (shown, never decided here)
+  check_reason?: string;
   derived_from: string | null;
 }
 
@@ -109,6 +111,8 @@ export interface EvidencePdf {
   file_id: string;
   page: string;
   box: PdfBox | null; // null = no box is stored, never guessed
+  check?: "PASS" | "CHECK_FAILED";
+  check_reason?: string;
 }
 
 export interface EvidenceNone {

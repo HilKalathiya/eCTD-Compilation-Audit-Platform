@@ -11,6 +11,7 @@ export const STATE_COLOR: Record<ChipState, { background: string; color: string;
   UNTRACED: { background: "#ffe3c2", color: "#7c3a00", label: "Untraced" },
   STALE: { background: "#fff3b0", color: "#5f4b00", label: "Stale" },
   HUMAN_REVIEW: { background: "#e5d9f7", color: "#3b1f6e", label: "Human review" },
+  DRAFT_UNCHECKED: { background: "#ffc247", color: "#4a2f00", label: "Draft, not cross-checked" }, // amber: never green until the run's cross-check traced the fact
 };
 
 const isChipSelected = (state: { selection: unknown }): boolean => state.selection instanceof NodeSelection && state.selection.node.type.name === "factChip";

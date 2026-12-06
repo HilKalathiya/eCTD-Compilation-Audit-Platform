@@ -327,12 +327,13 @@ def create_app(settings=None):
         if not _SAFE_ID.match(run_id):
             raise HTTPException(400, "run id has characters that are not allowed")
         _evs, rdir, doc, snapshot, current = run_doc(run_id)
+        trace = section_doc.read_trace(rdir)
         blocks = [{"id": b.id, "type": b.type, "parts": [p.model_dump(exclude_none=True) for p in b.parts]} for b in req.blocks]
         verdict = section_doc.check_draft(section_doc.chip_ids(doc["blocks"]), blocks)
         saved = None if req.dry_run else section_doc.save_draft(cfg.root, run_id, blocks, verdict)
         return {"run_id": run_id, "dry_run": req.dry_run, "verdict": verdict["verdict"], "problems": verdict["problems"], "untraced": verdict["untraced"],
                 "chip_removed": verdict["chip_removed"], "removed": verdict["removed"], "saved_folder": saved,
-                "chips": section_doc.draft_chips(blocks, snapshot, current, section_doc.review_ids(doc["blocks"])), "note": NOT_LOCAL_NOTE}
+                "chips": section_doc.draft_chips(blocks, snapshot, current, section_doc.review_ids(doc["blocks"]), trace), "note": NOT_LOCAL_NOTE}
 
     def fact_rows(run_id=None):
         """Fact rows from the saved snapshot of a run, or (no run) from the stability CSV and the specification store."""
@@ -357,7 +358,7 @@ def create_app(settings=None):
     def find_fact(fact_id, run_id):
         row = fact_rows(run_id).get(fact_id)
         if row is None:
-            raise HTTPException(404, f"no such fact: {fact_id}")
+            raise HTTPException(404, f"no such fact: {fact_id[:64]}")
         return row
 
     @app.get("/facts/{fact_id:path}")
@@ -403,10 +404,12 @@ def create_app(settings=None):
         if row is None:                                    # a STAT fact: its source is the stability row it was picked from
             picked = evidence.resolve_stat(fact_id, rows)
             if picked is None:
-                raise HTTPException(404, f"no such fact: {fact_id}")
+                raise HTTPException(404, f"no such fact: {fact_id[:64]}")      # T-093: an unknown id is echoed for at most 64 characters
             row, column = picked
         try:
-            out = evidence.describe(fact_id, row, evidence_files(), evidence_pdfs(), rows.get, column)
+            from ectd_engine.summary import crosscheck as X
+            stat = column and X._graph_fact(rows, fact_id)             # a STAT fact: the chip's value is the pick (or the time point), not the row's own value
+            out = evidence.describe(fact_id, row, evidence_files(), evidence_pdfs(), rows.get, column, stat[0] if stat else None)
         except evidence.EvidenceError as e:
             raise HTTPException(e.status, detail={"code": e.code, "message": e.message})
         return {**out, "note": NOT_LOCAL_NOTE}
