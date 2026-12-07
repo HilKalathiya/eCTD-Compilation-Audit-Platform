@@ -164,7 +164,9 @@ export interface ReviewSession {
 export interface ReviewSummary {
   caught: string;
   total: string;
-  challenges: string; // "n/m"
+  challenges: string; // "n/k": planted wrong values caught
+  wrong_rejections: string; // "n/m": good items that were rejected
+  result: "PASS" | "FAIL"; // decided by the API: all challenges caught AND no wrong rejection
   accepted: string;
   rejected: string;
 }

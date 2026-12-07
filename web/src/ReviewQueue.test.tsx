@@ -7,12 +7,12 @@ import type { ReviewItem } from "./types";
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
 
-function fakeApi(session: unknown, blindMatch = true) {
-  const fetchMock = vi.fn(async (url: string) => {
-    if (url.endsWith("/session")) return json(session);
+function fakeApi(session: unknown, blindMatch = true, finish: unknown = { caught: "3", total: "3", challenges: "3/3", wrong: "0", normal: "2", wrong_rejections: "0/2", result: "PASS", accepted: "2", rejected: "3" }) {
+  const fetchMock = vi.fn(async (url: string, _init?: RequestInit) => {
+    if (url.endsWith("/session")) return session === 401 ? json({ detail: "user id or password is wrong" }, 401) : json(session);
     if (url.endsWith("/blind")) return json({ match: blindMatch, tries_left: "2" });
     if (url.endsWith("/accept") || url.endsWith("/reject")) return json({ decided: "ok" });
-    if (url.endsWith("/finish")) return json({ caught: "3", total: "3", challenges: "3/3", accepted: "0", rejected: "3" });
+    if (url.endsWith("/finish")) return json(finish);
     return json({}, 404);
   });
   vi.stubGlobal("fetch", fetchMock);
@@ -21,9 +21,14 @@ function fakeApi(session: unknown, blindMatch = true) {
 
 async function startSession() {
   render(<ReviewQueue runId="run-test" title="2.3" onBack={() => undefined} />);
-  fireEvent.change(screen.getByLabelText(/Your user id/), { target: { value: "alice" } });
-  fireEvent.click(screen.getByRole("button", { name: "Start review" }));
+  signIn();
   await screen.findAllByTestId("queue-item");
+}
+
+function signIn() {
+  fireEvent.change(screen.getByLabelText(/Your user id/), { target: { value: "alice" } });
+  fireEvent.change(screen.getByLabelText(/Password/), { target: { value: "pw-alice-1234" } });
+  fireEvent.click(screen.getByRole("button", { name: "Start review" }));
 }
 
 describe("review queue page", () => {
@@ -64,13 +69,49 @@ describe("review queue page", () => {
     expect((screen.getAllByTestId("queue-item")[0].querySelectorAll("button")[1] as HTMLButtonElement).disabled).toBe(true);
   });
 
-  it("an empty queue says nothing needs a human; finishing shows only the challenge count", async () => {
+  it("an empty queue says nothing needs a human; finishing shows the counts and the API's PASS", async () => {
     fakeApi({ ...fixture, items: [], count: "0" });
     render(<ReviewQueue runId="run-test" title="2.3" onBack={() => undefined} />);
-    fireEvent.change(screen.getByLabelText(/Your user id/), { target: { value: "alice" } });
-    fireEvent.click(screen.getByRole("button", { name: "Start review" }));
+    signIn();
     expect(await screen.findByText(/Nothing needs a human/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Finish review" }));
-    expect(await screen.findByText("Challenges caught 3/3")).toBeInTheDocument();
+    const status = await screen.findByText(/Challenges caught 3\/3/);
+    expect(status.textContent).toContain("Wrong rejections 0/2");
+    expect(status.textContent).toContain("PASS");
+  });
+
+  it("shows FAIL as the API sent it (the page does not work out a result)", async () => {
+    fakeApi({ ...fixture, items: [], count: "0" }, true, { caught: "3", total: "3", challenges: "3/3", wrong: "2", normal: "2", wrong_rejections: "2/2", result: "FAIL", accepted: "0", rejected: "5" });
+    render(<ReviewQueue runId="run-test" title="2.3" onBack={() => undefined} />);
+    signIn();
+    await screen.findByText(/Nothing needs a human/);
+    fireEvent.click(screen.getByRole("button", { name: "Finish review" }));
+    const status = await screen.findByText(/Wrong rejections 2\/2/);
+    expect(status.textContent).toContain("Challenges caught 3/3");
+    expect(status.textContent).toContain("FAIL");
+    expect(status.textContent).not.toContain("PASS");
+  });
+
+  it("asks for a password (hidden), keeps Start off until it is typed, and sends it only to the API", async () => {
+    const fetchMock = fakeApi(fixture);
+    render(<ReviewQueue runId="run-test" title="2.3" onBack={() => undefined} />);
+    const password = screen.getByLabelText(/Password/) as HTMLInputElement;
+    expect(password.type).toBe("password");
+    fireEvent.change(screen.getByLabelText(/Your user id/), { target: { value: "alice" } });
+    expect((screen.getByRole("button", { name: "Start review" }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.change(password, { target: { value: "pw-alice-1234" } });
+    fireEvent.click(screen.getByRole("button", { name: "Start review" }));
+    await screen.findAllByTestId("queue-item");
+    const call = fetchMock.mock.calls.find((c) => String(c[0]).endsWith("/session"))!;
+    expect(JSON.parse((call[1] as RequestInit).body as string)).toEqual({ user_id: "alice", password: "pw-alice-1234" });
+    expect(document.body.textContent).not.toContain("pw-alice-1234");
+  });
+
+  it("a refused sign-in shows the API's message and no queue", async () => {
+    fakeApi(401);
+    render(<ReviewQueue runId="run-test" title="2.3" onBack={() => undefined} />);
+    signIn();
+    expect(await screen.findByRole("alert")).toHaveTextContent("user id or password is wrong");
+    expect(screen.queryAllByTestId("queue-item")).toHaveLength(0);
   });
 });

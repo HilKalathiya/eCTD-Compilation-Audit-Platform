@@ -1,4 +1,5 @@
 """The review queue: which items need a human, how risky each is (an integer table), blind entry, and hidden challenge items. All logic is here; the web page only shows it."""
+import hashlib
 import random
 import secrets
 import threading
@@ -19,14 +20,22 @@ RISK_TABLE = {
     "HUMAN_REVIEW": 60,      # the number sits in the HUMAN REVIEW REQUIRED route
     "EXTRAPOLATED": 50,      # the fact is marked as extrapolated
     "DRAFT_UNCHECKED": 40,   # the cross-check did not trace it
-    "NEAR_LIMIT": 30,        # the value is within NEAR_LIMIT_PERCENT of a limit
+    "NEAR_LIMIT": 30,        # the value is close to a limit (see NEAR_LIMIT_PERCENT)
 }
 BLIND_THRESHOLD = 80          # risk >= this: the reviewer types the value from the source and never sees the system's value
-NEAR_LIMIT_PERCENT = 5        # "within 5% of the limit" = distance to the limit <= 5% of the limit
+NEAR_LIMIT_PERCENT = 5        # two-sided limit: distance to a bound <= 5% of the spec width; one-sided: <= 5% of the bound
+BAND_PERCENT = 10             # a planted wrong value with no spec range stays within this percent of the true value
+MAX_STEPS = 50                # a planted wrong value is the true value moved by 1..MAX_STEPS units of its last decimal
 CHALLENGES_PER_SESSION = 3    # hidden wrong values per review session
 BLIND_MAX_TRIES = 3           # wrong typed values per item and session before it is locked
 MAX_SESSIONS = 500            # sessions kept in memory; the oldest goes first
-CHIP_STATE_REASONS = ("MISMATCH", "UNTRACED", "STALE", HUMAN_REVIEW, "DRAFT_UNCHECKED")
+MASKED_REASON = "details are hidden while a review session is open on this run"
+CHIP_STATE_REASONS =("MISMATCH", "UNTRACED", "STALE", HUMAN_REVIEW, "DRAFT_UNCHECKED")
+
+
+def public_ref(session_id):
+    """The label of a session in the ledger and logs: a hash of the session id, not the id. The id works as a key to the session, so it is never written anywhere."""
+    return "S-" + hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:16]
 
 
 class ReviewError(Exception):
@@ -39,10 +48,19 @@ class ReviewError(Exception):
 
 # ---------- the queue ----------
 
-def limit_reasons(row, value_text):
-    """Reasons from the fact's limit: OOS (outside), NEAR_LIMIT (inside but within NEAR_LIMIT_PERCENT of a bound), CHECK_FAILED (a limit that cannot be read: fail closed). Decimal only."""
+def limit_applies(fact_id, row):
+    """A limit belongs to the attribute of its row. It is checked only for a fact that IS that attribute's result: not for a time point (the minutes of "Dissolution (15 min)"),
+    not for a value read out of a condition text (derived = yes, e.g. a storage temperature)."""
+    if str(fact_id or "").endswith("|timepoint"):
+        return False
+    return str((row or {}).get("derived") or "").lower() != "yes"
+
+
+def limit_reasons(row, value_text, fact_id=""):
+    """Reasons from the fact's limit: OOS (outside), NEAR_LIMIT (inside but close to a bound), CHECK_FAILED (a limit that cannot be read: fail closed). Decimal only.
+    NEAR_LIMIT: two-sided limit = distance to a bound <= NEAR_LIMIT_PERCENT of the spec width (high - low); one-sided = <= NEAR_LIMIT_PERCENT of the bound."""
     text = str((row or {}).get("limit_text") or "").strip()
-    if not text:
+    if not text or not limit_applies(fact_id, row):
         return []
     try:
         limit = SF.parse_limit(text)
@@ -53,10 +71,13 @@ def limit_reasons(row, value_text):
         return []
     if SF.is_outside(value, limit):
         return ["OOS"]
-    for bound in limit:
-        if bound is not None and bound != 0 and abs(value - bound) * 100 <= NEAR_LIMIT_PERCENT * abs(bound):
-            return ["NEAR_LIMIT"]
-    return []
+    low, high = limit
+    if low is not None and high is not None:
+        near = min(abs(value - low), abs(value - high)) * 100 <= NEAR_LIMIT_PERCENT * (high - low)
+    else:
+        bound = low if low is not None else high
+        near = bound != 0 and abs(value - bound) * 100 <= NEAR_LIMIT_PERCENT * abs(bound)
+    return ["NEAR_LIMIT"] if near else []
 
 
 def is_extrapolated(row):
@@ -82,23 +103,41 @@ def location_of(row):
     return {"file": str(row.get("doc_id") or ""), "locator": str(row.get("locator") or ""), "page": str(row.get("page") or "")}
 
 
-def build_queue(doc_blocks, snapshot, check_of):
-    """The items that need a human, riskiest first. `doc_blocks` = section_doc.build_doc()["blocks"]; `check_of(fact_id)` = "PASS" | "CHECK_FAILED" | None (no source).
-    Empty when every chip is VERIFIED, every highlight passes and no value is out of or near a limit. Order: risk high to low, then item id (stable)."""
-    found = {}
+def chip_keys(doc_blocks):
+    """Every chip of the document with its item id: the fact id, or (a number with no fact id) "n:<block>:<k>". One rule for the queue and for the masking."""
     for block in doc_blocks:
         loose = 0
         for c in block["content"]:
             if c["type"] != "chip":
                 continue
-            fid = c["fact_id"]
-            key = fid if fid else f"n:{block['id']}:{loose}"
-            if not fid:
+            if c["fact_id"]:
+                yield c, c["fact_id"]
+            else:
+                yield c, f"n:{block['id']}:{loose}"
                 loose += 1
-            it = found.setdefault(key, {"item_id": key, "fact_id": fid, "kind": "fact" if fid else "number", "label": c["label"], "unit": c["unit"], "value": c["value"],
-                                        "reasons": set(), "row": source_row(snapshot, fid) if fid else None})
-            if c["state"] != VERIFIED:
-                it["reasons"].add(c["state"])
+
+
+def mask_doc(blocks, hidden):
+    """A copy of the blocks where the chips named in `hidden` (item ids) have value None and a reason that names no value (a MISMATCH reason quotes both numbers).
+    Used while a review session is open (a local-demo protection)."""
+    keys = {id(c): k for c, k in chip_keys(blocks)}
+    out = []
+    for block in blocks:
+        content = [dict(c, value=None, reason=MASKED_REASON if c.get("reason") else "") if keys.get(id(c)) in hidden else c for c in block["content"]]
+        out.append(dict(block, content=content))
+    return out
+
+
+def build_queue(doc_blocks, snapshot, check_of):
+    """The items that need a human, riskiest first. `doc_blocks` = section_doc.build_doc()["blocks"]; `check_of(fact_id)` = "PASS" | "CHECK_FAILED" | None (no source).
+    Empty when every chip is VERIFIED, every highlight passes and no value is out of or near a limit. Order: risk high to low, then item id (stable)."""
+    found = {}
+    for c, key in chip_keys(doc_blocks):
+        fid = c["fact_id"]
+        it = found.setdefault(key, {"item_id": key, "fact_id": fid, "kind": "fact" if fid else "number", "label": c["label"], "unit": c["unit"], "value": c["value"],
+                                    "reasons": set(), "row": source_row(snapshot, fid) if fid else None})
+        if c["state"] != VERIFIED:
+            it["reasons"].add(c["state"])
     for it in found.values():
         fid = it["fact_id"]
         if not fid:
@@ -110,7 +149,7 @@ def build_queue(doc_blocks, snapshot, check_of):
             it["reasons"].add("CHECK_FAILED")                  # a source that cannot be shown is not proof (fail closed)
         g = X._graph_fact(snapshot, fid)
         if g is not None:
-            it["reasons"].update(limit_reasons(it["row"], g[0]))
+            it["reasons"].update(limit_reasons(it["row"], g[0], fid))
         if is_extrapolated(it["row"]):
             it["reasons"].add("EXTRAPOLATED")
     items = []
@@ -120,47 +159,51 @@ def build_queue(doc_blocks, snapshot, check_of):
         reasons = sorted(it["reasons"], key=lambda r: (-RISK_TABLE[r], r))
         risk = sum(RISK_TABLE[r] for r in reasons)
         items.append({"item_id": it["item_id"], "fact_id": it["fact_id"], "kind": it["kind"], "label": it["label"], "unit": it["unit"], "value": it["value"],
-                      "reasons": reasons, "risk": risk, "blind": bool(it["fact_id"]) and risk >= BLIND_THRESHOLD, "location": location_of(it["row"])})
+                      "reasons": reasons, "risk": risk, "blind": bool(it["fact_id"]) and risk >= BLIND_THRESHOLD, "location": location_of(it["row"]),
+                      "limit_text": str((it["row"] or {}).get("limit_text") or "") if limit_applies(it["fact_id"], it["row"]) else ""})      # limit_text: used only to keep a planted value in range; never sent to the page
     items.sort(key=lambda i: (-i["risk"], i["item_id"]))
     return items
 
 
 # ---------- the planted wrong values ----------
 
-def _last_digit_up(text):
-    for i in range(len(text) - 1, -1, -1):
-        if text[i].isdigit():
-            return text[:i] + str((int(text[i]) + 1) % 10) + text[i + 1:]
-    return text
+def _digit_count(text):
+    return sum(ch.isdigit() for ch in text)
 
 
-def _swap_first_digits(text):
-    idx = [i for i, ch in enumerate(text) if ch.isdigit()]
-    if len(idx) < 2 or text[idx[0]] == text[idx[1]]:
-        return text
-    chars = list(text)
-    chars[idx[0]], chars[idx[1]] = chars[idx[1]], chars[idx[0]]
-    return "".join(chars)
-
-
-def _shift_decimal(text):
+def perturb(value_text, rng, limit_text=""):
+    """A deliberately wrong version of a number that looks exactly like a real one, or None when there is no such value.
+    Same decimals, same digit count, same sign (the unit is not touched: the page shows the item's own unit). The value moves by 1..MAX_STEPS units of its last decimal and stays
+    plausible: inside the spec range when the fact has one (a two-sided limit; a one-sided limit also keeps the BAND_PERCENT band), else within BAND_PERCENT of the true value.
+    No digit swap and no x10: those look odd, and a test of the eye for oddness is not a test of reading the source. Decimal only, never a float."""
     try:
-        return format(Decimal(text).scaleb(1), "f")
+        v = Decimal(str(value_text).strip())
     except InvalidOperation:
-        return text
-
-
-PERTURBATIONS = (_last_digit_up, _swap_first_digits, _shift_decimal)       # the perturbation table; the first one that changes the text is used
-
-
-def perturb(value_text, rng):
-    """A deliberately wrong version of a number, or None when it has no digit. Always different from the input; never a float."""
-    start = rng.randrange(len(PERTURBATIONS))
-    for k in range(len(PERTURBATIONS)):
-        out = PERTURBATIONS[(start + k) % len(PERTURBATIONS)](value_text)
-        if out != value_text:
-            return out
-    return None
+        return None
+    if not v.is_finite() or v.as_tuple().exponent > 0:
+        return None
+    width = abs(v) * BAND_PERCENT / 100
+    low, high = v - width, v + width
+    try:
+        limit = SF.parse_limit(limit_text)
+    except ValueError:
+        limit = None
+    if limit is not None:
+        if limit[0] is not None and limit[1] is not None:
+            low, high = limit                                           # the spec range replaces the 10% band
+        else:
+            low = max(low, limit[0]) if limit[0] is not None else low
+            high = min(high, limit[1]) if limit[1] is not None else high
+    unit = Decimal(1).scaleb(v.as_tuple().exponent)                     # one unit of the last decimal
+    digits = _digit_count(str(value_text).strip())
+    options = []
+    for k in range(1, MAX_STEPS + 1):
+        for sign in (1, -1):
+            c = v + sign * k * unit
+            text = format(c, "f")
+            if low <= c <= high and c.is_signed() == v.is_signed() and _digit_count(text) == digits and text != str(value_text).strip():
+                options.append(text)
+    return rng.choice(options) if options else None
 
 
 # ---------- sessions (kept in memory on the server only) ----------
@@ -176,13 +219,14 @@ class ReviewStore:
     def start(self, run_id, user_id, items):
         """New session over `items` (build_queue output). Picks the challenge items now and keeps them secret."""
         rng = self.rng
-        eligible = [i for i in items if i["fact_id"] and not i["blind"] and any(ch.isdigit() for ch in i["value"])]
-        picks = rng.sample(eligible, min(CHALLENGES_PER_SESSION, len(eligible)))
+        eligible = [i for i in items if i["fact_id"] and not i["blind"] and i["value"] and any(ch.isdigit() for ch in i["value"])]
         shown, secret = {}, {}
         for i in items:
             shown[i["item_id"]] = None if i["blind"] else i["value"]
-        for p in picks:
-            wrong = perturb(p["value"], rng)
+        for p in rng.sample(eligible, len(eligible)):                    # random order; the first CHALLENGES_PER_SESSION that have a plausible wrong value are used
+            if len(secret) >= CHALLENGES_PER_SESSION:
+                break
+            wrong = perturb(p["value"], rng, p.get("limit_text", ""))
             if wrong is not None:
                 shown[p["item_id"]] = wrong
                 secret[p["item_id"]] = secrets.token_hex(8)
@@ -191,7 +235,7 @@ class ReviewStore:
             while len(self._sessions) >= MAX_SESSIONS:
                 self._sessions.pop(next(iter(self._sessions)))
             self._sessions[sid] = {"run_id": run_id, "user_id": user_id, "items": items, "shown": shown, "challenges": secret, "decided": {}, "blind_ok": set(),
-                                   "tries": {}, "finished": False, "caught": 0}
+                                   "tries": {}, "finished": False}
         return sid
 
     def get(self, sid, run_id):
@@ -247,26 +291,48 @@ class ReviewStore:
             s["decided"][item_id] = action
             return item
 
+    @staticmethod
+    def score(s):
+        """The honest score of a finished session. caught = challenge items rejected (of all challenges). A wrong rejection = a normal item (its value is the true one) that was rejected,
+        except a blind item rejected after wrong entries only (a locked item can only be rejected); a blind item rejected with no entry tried at all does count as wrong.
+        PASS only when every challenge is caught AND there is no wrong rejection, so rejecting everything is never a pass."""
+        challenges = s["challenges"]
+        caught = sum(1 for k in challenges if s["decided"].get(k) == "reject")
+        normal = [i for i in s["items"] if i["item_id"] not in challenges]
+        wrong = 0
+        for i in normal:
+            k = i["item_id"]
+            if s["decided"].get(k) == "reject" and (not i["blind"] or k in s["blind_ok"] or s["tries"].get(k, 0) == 0):
+                wrong += 1
+        acc = sum(1 for a in s["decided"].values() if a == "accept")
+        return {"caught": str(caught), "total": str(len(challenges)), "challenges": f"{caught}/{len(challenges)}",
+                "wrong": str(wrong), "normal": str(len(normal)), "wrong_rejections": f"{wrong}/{len(normal)}",
+                "result": "PASS" if caught == len(challenges) and wrong == 0 else "FAIL",
+                "accepted": str(acc), "rejected": str(len(s["decided"]) - acc)}
+
     def finish(self, sid, run_id):
-        """Close the session once every item has a decision. Returns the summary: challenges caught n/total (never which ones)."""
+        """Close the session once every item has a decision. Returns the score: challenges caught n/k and wrong rejections n/m (never which items), and PASS or FAIL."""
         with self._lock:
             s = self.get(sid, run_id)
             if s["finished"]:
                 raise ReviewError(409, "SESSION_FINISHED", "this review session is finished")
             if len(s["decided"]) < len(s["items"]):
                 raise ReviewError(409, "UNDECIDED_ITEMS", "every item needs a decision before the session can finish")
-            caught = sum(1 for k in s["challenges"] if s["decided"][k] == "reject")
-            s["finished"], s["caught"] = True, caught
-            acc = sum(1 for a in s["decided"].values() if a == "accept")
-            return {"caught": str(caught), "total": str(len(s["challenges"])), "challenges": f"{caught}/{len(s['challenges'])}", "accepted": str(acc), "rejected": str(len(s["decided"]) - acc)}
+            s["finished"] = True
+            return self.score(s)
 
     def summary(self, sid, run_id):
         s = self.get(sid, run_id)
         if not s["finished"]:
             raise ReviewError(409, "SESSION_OPEN", "the summary is shown after the session is finished")
-        n, total = s["caught"], len(s["challenges"])
-        acc = sum(1 for a in s["decided"].values() if a == "accept")
-        return {"caught": str(n), "total": str(total), "challenges": f"{n}/{total}", "accepted": str(acc), "rejected": str(len(s["decided"]) - acc)}
+        return self.score(s)
+
+    def hidden(self, run_id=None):
+        """Item ids (a fact id, or "n:<block>:<k>") that belong to the queue of a session that is still open (on `run_id`, or on any run when None).
+        While a session is open the document and fact answers show no value for these, so the review page is the only place a value is seen."""
+        with self._lock:
+            return {k for s in self._sessions.values() if not s["finished"] and (run_id is None or s["run_id"] == run_id)
+                    for i in s["items"] for k in (i["item_id"], i["fact_id"]) if k}
 
     def challenge_ids(self, sid):
         """For tests only (they hold the store): the secret challenge tokens of a session. The app never calls this."""

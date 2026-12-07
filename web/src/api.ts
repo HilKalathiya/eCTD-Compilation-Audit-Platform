@@ -62,7 +62,7 @@ async function postJson<T>(path: string, body: unknown): Promise<T> {
 
 const reviewPath = (runId: string, what: string) => `/review/${encodeURIComponent(runId)}/${what}`;
 
-export const startReview = (runId: string, userId: string) => postJson<ReviewSession>(reviewPath(runId, "session"), { user_id: userId });
+export const startReview = (runId: string, userId: string, password: string) => postJson<ReviewSession>(reviewPath(runId, "session"), { user_id: userId, password });
 export const blindEntry = (runId: string, sessionId: string, itemId: string, typed: string) =>
   postJson<{ match: boolean; tries_left: string }>(reviewPath(runId, "blind"), { session_id: sessionId, item_id: itemId, typed });
 export const decideItem = (runId: string, sessionId: string, itemId: string, action: "accept" | "reject") =>

@@ -16,6 +16,7 @@ interface Props {
 
 export function ReviewQueue(props: Props) {
   const [userId, setUserId] = useState("");
+  const [password, setPassword] = useState("");
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [items, setItems] = useState<ReviewItem[]>([]);
   const [typed, setTyped] = useState<Record<string, string>>({});
@@ -35,7 +36,8 @@ export function ReviewQueue(props: Props) {
 
   const start = () =>
     guard(async () => {
-      const session = await startReview(props.runId, userId.trim());
+      const session = await startReview(props.runId, userId.trim(), password);
+      setPassword(""); // the password is not kept once the API has checked it
       setSessionId(session.session_id);
       setItems(session.items);
     });
@@ -72,7 +74,10 @@ export function ReviewQueue(props: Props) {
           <label>
             Your user id <input value={userId} onChange={(e) => setUserId(e.target.value)} />
           </label>{" "}
-          <button type="button" onClick={start} disabled={userId.trim() === ""}>
+          <label>
+            Password <input type="password" autoComplete="off" value={password} onChange={(e) => setPassword(e.target.value)} />
+          </label>{" "}
+          <button type="button" onClick={start} disabled={userId.trim() === "" || password === ""}>
             Start review
           </button>
         </p>
@@ -134,7 +139,11 @@ export function ReviewQueue(props: Props) {
           </button>
         </p>
       )}
-      {summary && <p role="status">Challenges caught {summary.challenges}</p>}
+      {summary && (
+        <p role="status">
+          Challenges caught {summary.challenges} · Wrong rejections {summary.wrong_rejections} · <strong>{summary.result}</strong>
+        </p>
+      )}
     </section>
   );
 }

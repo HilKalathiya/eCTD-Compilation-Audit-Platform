@@ -52,8 +52,8 @@ class ReviewBase(EvidenceBase):
         (self.render / "crosscheck.csv").write_text("\n".join(text) + "\n", encoding="utf-8")
 
     # -- helpers --
-    def session(self, user="alice", run_id=None):
-        r = self.client.post(f"/review/{run_id or self.run_id}/session", json={"user_id": user})
+    def session(self, user="alice", run_id=None, password=None):
+        r = self.client.post(f"/review/{run_id or self.run_id}/session", json={"user_id": user, "password": password or (self.PW_BOB if user == "bob" else self.PW_ALICE)})
         self.assertEqual(r.status_code, 200, r.text)
         return r.json()
 
@@ -67,15 +67,18 @@ class ReviewBase(EvidenceBase):
         j = self.client.get(f"/evidence/{fid}?run_id={self.run_id}").json()
         return j["cell_text"].replace("NLT ", "").strip()
 
-    def run_bot(self, kind):
-        """A reviewer bot. accept_all: accepts every item (rejects only where the API forces it). evidence: reads /evidence and compares with the shown value."""
-        sess = self.session()
+    def run_bot(self, kind, sess=None):
+        """A reviewer bot. accept_all: accepts every item (rejects only where the API forces it). reject_all: rejects every item without looking.
+        evidence: reads /evidence and compares with the shown value (the bot that does what a careful reviewer does)."""
+        sess = sess or self.session()
         sid = sess["session_id"]
         for it in sess["items"]:
             ids = dict(session_id=sid, item_id=it["item_id"])
             if kind == "accept_all":
                 if self.post("accept", **ids).status_code == 409:
                     self.assertEqual(self.post("reject", **ids).status_code, 200)
+            elif kind == "reject_all":
+                self.assertEqual(self.post("reject", **ids).status_code, 200)
             else:
                 cell = self.real_cell(it["fact_id"])
                 if it["blind"]:
@@ -140,14 +143,21 @@ class QueueContents(ReviewBase):
 class LimitRules(unittest.TestCase):
     def test_near_limit_is_within_five_percent_and_out_of_limit_is_oos(self):
         r = lambda limit, value: review.limit_reasons({"limit_text": limit}, value)
-        self.assertEqual(r("NLT 80", "83"), ["NEAR_LIMIT"])          # 3 is 3.75% of 80
+        self.assertEqual(r("NLT 80", "83"), ["NEAR_LIMIT"])          # one-sided: 3 is 3.75% of the bound 80
         self.assertEqual(r("NLT 80", "84"), ["NEAR_LIMIT"])           # 4 is exactly 5% of 80: still "within 5%"
         self.assertEqual(r("NLT 80", "84.1"), [])
         self.assertEqual(r("NLT 80", "79.9"), ["OOS"])
         self.assertEqual(r("NMT 0.50", "0.49"), ["NEAR_LIMIT"])
         self.assertEqual(r("NMT 0.50", "0.51"), ["OOS"])
-        self.assertEqual(r("95.0-105.0", "104.0"), ["NEAR_LIMIT"])
-        self.assertEqual(r("90.0-110.0", "100.0"), [])                # 10 away from both ends, more than 5% of either
+        # two-sided: 5% of the spec WIDTH (here 10.0 wide -> 0.5), not 5% of a bound
+        self.assertEqual(r("95.0-105.0", "95.5"), ["NEAR_LIMIT"])
+        self.assertEqual(r("95.0-105.0", "104.5"), ["NEAR_LIMIT"])
+        self.assertEqual(r("95.0-105.0", "95.6"), [])
+        self.assertEqual(r("95.0-105.0", "104.4"), [])
+        self.assertEqual(r("95.0-105.0", "104.0"), [])                # the old rule (5% of the bound, 5.25) called this NEAR
+        self.assertEqual(r("95.0-105.0", "100.0"), [])                # mid-range is never near
+        self.assertEqual(r("95.0-105.0", "105.1"), ["OOS"])
+        self.assertEqual(r("90.0-110.0", "100.0"), [])
         self.assertEqual(r("", "5"), [])
         self.assertEqual(r("about 80", "80"), ["CHECK_FAILED"])        # an unreadable limit fails closed
         self.assertEqual(r("NLT 80", "n/a"), ["CHECK_FAILED"])
@@ -156,6 +166,23 @@ class LimitRules(unittest.TestCase):
         self.assertTrue(review.is_extrapolated({"extrapolated": "yes"}))
         self.assertTrue(review.is_extrapolated({"definition": "value extrapolated from 24 months"}))
         self.assertFalse(review.is_extrapolated({"definition": "stability row 3"}))
+
+    def test_a_limit_is_checked_only_for_the_attribute_it_belongs_to(self):
+        """T-096: the minutes of "Dissolution (15 min)" (15) are not a dissolution result: against 'NLT 80' they gave a false OOS. A value read from a condition text has no limit either."""
+        row = {"limit_text": "NLT 80", "attribute": "Dissolution (15 min)", "derived": ""}
+        self.assertEqual(review.limit_reasons(row, "15", "M23-STAT|25C/60%RH|Dissolution (15 min)|timepoint"), [])
+        self.assertEqual(review.limit_reasons(row, "70", "M23-STAT|25C/60%RH|Dissolution (15 min)|min"), ["OOS"])             # planted: the same row's real result still fails
+        self.assertEqual(review.limit_reasons(dict(row, derived="yes"), "20", "M23-P8|20-25C CRT|storage_low|36"), [])
+        self.assertEqual(review.limit_reasons(dict(row, derived="yes"), "20"), [])
+        self.assertFalse(review.limit_applies("x|timepoint", {}))
+        self.assertTrue(review.limit_applies("x|min", {}))
+
+    def test_a_timepoint_chip_never_enters_the_queue_for_its_limit(self):
+        stat = "M23-STAT|25C/60%RH|Dissolution (15 min)|timepoint"
+        facts = {"R1": {"fact_id": "R1", "family": "stability", "kind": "demo", "condition": "25C/60%RH", "attribute": "Dissolution (15 min)", "limit_text": "NLT 80", "value_text": "90",
+                        "unit": "%", "test": "t", "doc_id": "x.csv", "locator": "row=2"}}
+        blocks = [{"id": "b0", "human_review": False, "content": [{"type": "chip", "fact_id": stat, "label": "tp", "value": "15", "unit": "min", "state": "VERIFIED", "reason": ""}]}]
+        self.assertEqual(review.build_queue(blocks, facts, lambda fid: "PASS"), [])
 
     def test_near_limit_and_oos_and_extrapolated_put_a_value_in_the_queue(self):
         facts = {"F-near": {"limit_text": "NLT 80", "value_text": "83", "unit": "%"}, "F-oos": {"limit_text": "NLT 80", "value_text": "70", "unit": "%"},
@@ -288,7 +315,10 @@ class Challenges(ReviewBase):
         for word in ("challenge_id", "is_challenge"):
             self.assertNotIn(word, everything)
         result = self.ledger_events("REVIEW_CHALLENGE_RESULT")
-        self.assertEqual([(b["caught"], b["total"], sorted(b)) for _r, b in result], [(0, 3, ["caught", "run_id", "session_id", "total"])])
+        self.assertEqual([(b["caught"], b["total"], b["result"], sorted(b)) for _r, b in result],
+                         [(0, 3, "FAIL", ["caught", "normal", "result", "run_id", "session_id", "total", "wrong"])])
+        stored = "\n".join(records + [str(r) for r in core.fetch_rows(self.conn, self.table)])
+        self.assertNotIn(sid, stored)                                                    # the session id is a key: ledger rows and log lines hold only its public reference
 
     def test_fewer_than_three_normal_items_give_fewer_challenges(self):
         self.put_doc(chips=[(FID_B, "36")], wrong=())
@@ -303,20 +333,56 @@ class Challenges(ReviewBase):
             self.assertNotIn(FID_A, self.store.challenge_items(sid))
 
 
+def decimals(text):
+    return len(text.split(".")[1]) if "." in text else 0
+
+
+def digits(text):
+    return sum(ch.isdigit() for ch in text)
+
+
 class Perturbation(unittest.TestCase):
-    def test_a_wrong_value_always_differs_and_stays_a_number_text(self):
+    def test_a_wrong_value_looks_exactly_like_a_real_one(self):
+        """T-096: same decimals, same digit count, same sign; always different; plausible (inside the spec range, else within 10% of the true value)."""
         rng = random.Random(7)
-        for text in ("36", "96.00", "0.15", "9", "100", "20", "11", "0", "0.00", "-5"):
-            for _ in range(20):
+        for text in ("36", "96.00", "0.15", "100", "20", "11", "98.52", "0.050", "-5.5", "1234.5"):
+            for _ in range(60):
                 out = review.perturb(text, rng)
                 self.assertIsNotNone(out, text)
                 self.assertNotEqual(out, text)
-                Decimal(out)                                                              # still a number, written as text
+                self.assertEqual((decimals(out), digits(out), out.startswith("-")), (decimals(text), digits(text), text.startswith("-")), (text, out))
+                self.assertLessEqual(abs(Decimal(out) - Decimal(text)) * 10, abs(Decimal(text)), (text, out))                # within 10% of the true value
         self.assertIsNone(review.perturb("n/a", rng))
 
-    def test_every_entry_of_the_perturbation_table_changes_a_plain_number(self):
-        for fn in review.PERTURBATIONS:
-            self.assertNotEqual(fn("96.52"), "96.52", fn.__name__)
+    def test_no_value_for_which_a_same_looking_wrong_one_does_not_exist(self):
+        rng = random.Random(1)
+        for text in ("0", "0.00", "9", "n/a", "NaN", ""):             # 9: the 10% band (8.1-9.9) holds no other integer; 0 has no band; the rest is not a number
+            self.assertIsNone(review.perturb(text, rng), text)
+
+    def test_the_old_odd_looking_entries_are_gone(self):
+        """No x10 (36 -> 360) and no digit swap (96.52 -> 69.52): they test the eye for oddness, not the reading of the source."""
+        rng = random.Random(3)
+        for text in ("36", "96.52", "12.5"):
+            for _ in range(200):
+                out = review.perturb(text, rng)
+                self.assertNotEqual(Decimal(out), Decimal(text) * 10, (text, out))
+                self.assertLess(abs(Decimal(out) - Decimal(text)), Decimal(text) / 5, (text, out))
+        self.assertFalse(hasattr(review, "PERTURBATIONS"))
+
+    def test_a_two_sided_spec_range_is_the_band(self):
+        rng = random.Random(5)
+        seen = set()
+        for _ in range(300):
+            out = Decimal(review.perturb("100.0", rng, "99.5-100.5"))
+            self.assertTrue(Decimal("99.5") <= out <= Decimal("100.5"), out)       # not the 10% band (90-110): the spec range
+            seen.add(out)
+        self.assertGreater(len(seen), 3)
+
+    def test_a_one_sided_limit_keeps_the_value_on_the_right_side_of_the_bound(self):
+        rng = random.Random(6)
+        for _ in range(300):
+            out = Decimal(review.perturb("80.5", rng, "NLT 80"))
+            self.assertTrue(Decimal("80") <= out <= Decimal("88.55"), out)
 
 
 class SessionRules(ReviewBase):
@@ -331,8 +397,8 @@ class SessionRules(ReviewBase):
         self.assertEqual(self.client.get(f"/review/other-run/queue?session_id={sid}").status_code, 404)
 
     def test_a_bad_user_or_run_id_is_400_and_a_second_decision_is_409(self):
-        self.assertEqual(self.client.post(f"/review/{self.run_id}/session", json={"user_id": "a b;c"}).status_code, 400)
-        self.assertEqual(self.client.post("/review/x%20y/session", json={"user_id": "alice"}).status_code, 400)
+        self.assertEqual(self.client.post(f"/review/{self.run_id}/session", json={"user_id": "a b;c", "password": "x"}).status_code, 400)
+        self.assertEqual(self.client.post("/review/x%20y/session", json={"user_id": "alice", "password": self.PW_ALICE}).status_code, 400)
         sid = self.session()["session_id"]
         self.assertEqual(self.post("reject", session_id=sid, item_id=FID_B).status_code, 200)
         self.assertEqual(self.post("accept", session_id=sid, item_id=FID_B).status_code, 409)
@@ -346,12 +412,237 @@ class SessionRules(ReviewBase):
         self.assertEqual((j["verify"]["reason"], j["verify"]["seq"]), (before["reason"], before["seq"]))
         self.assertIn(j["verify"]["reason"], ("RENDER_MISMATCH", "GRAPH_MISMATCH"))
         kinds = {e["event_type"] for e in j["events"]}
-        self.assertTrue({"REVIEW_ACCEPT", "REVIEW_REJECT", "REVIEW_BLIND", "REVIEW_CHALLENGE_RESULT"} <= kinds)
+        self.assertTrue({"REVIEW_SESSION_START", "REVIEW_ACCEPT", "REVIEW_REJECT", "REVIEW_BLIND", "REVIEW_CHALLENGE_RESULT"} <= kinds)
 
     def test_a_finished_session_takes_no_more_decisions(self):
         sid, _ = self.run_bot("accept_all")
         r = self.post("reject", session_id=sid, item_id=FID_B)
         self.assertEqual((r.status_code, r.json()["detail"]["code"]), (409, "SESSION_FINISHED"))
+
+
+class Scoring(ReviewBase):
+    """T-096: a session passes only with every challenge caught AND no wrong rejection. Rejecting everything is not care."""
+
+    def test_a_reviewer_who_reads_the_source_passes(self):
+        sid, done = self.run_bot("evidence")
+        self.assertEqual((done["challenges"], done["wrong_rejections"], done["result"]), ("3/3", "0/2", "PASS"))                   # 5 items: 3 challenges, 2 normal (the blind one + one more)
+        self.assertEqual(self.client.get(f"/review/{self.run_id}/summary?session_id={sid}").json()["result"], "PASS")
+
+    def test_a_reviewer_who_rejects_everything_fails(self):
+        sid, done = self.run_bot("reject_all")
+        self.assertEqual(done["challenges"], "3/3")                                       # every planted value was "caught" ...
+        self.assertEqual((done["wrong"], done["normal"], done["result"]), ("2", "2", "FAIL"))         # ... and every good item was rejected too
+        self.assertEqual(done["wrong_rejections"], "2/2")
+
+    def test_a_reviewer_who_accepts_everything_fails(self):
+        sid, done = self.run_bot("accept_all")
+        self.assertEqual((done["challenges"], done["result"]), ("0/3", "FAIL"))
+
+    def test_catching_all_challenges_but_rejecting_one_good_item_still_fails(self):
+        sess = self.session()
+        sid, chal = sess["session_id"], set(self.store.challenge_items(sess["session_id"]))
+        normal = [i for i in sess["items"] if i["item_id"] not in chal]
+        for it in sess["items"]:
+            ids = dict(session_id=sid, item_id=it["item_id"])
+            if it["item_id"] in chal or it is normal[0]:
+                self.assertEqual(self.post("reject", **ids).status_code, 200)
+            elif it["blind"]:
+                self.assertTrue(self.post("blind", typed=self.real_cell(it["fact_id"]), **ids).json()["match"])
+                self.assertEqual(self.post("accept", **ids).status_code, 200)
+            else:
+                self.assertEqual(self.post("accept", **ids).status_code, 200)
+        done = self.post("finish", session_id=sid).json()
+        self.assertEqual((done["challenges"], done["result"]), ("3/3", "FAIL"))
+        self.assertEqual(done["wrong"], "1")
+
+    def test_a_locked_blind_item_may_be_rejected_without_a_penalty_but_an_untried_one_may_not(self):
+        sess = self.session()
+        sid, chal = sess["session_id"], set(self.store.challenge_items(sess["session_id"]))
+        ids = dict(session_id=sid, item_id=FID_A)
+        for n in (1, 2, 3):
+            self.post("blind", typed=f"9{n}", **ids)
+        for it in sess["items"]:
+            if it["item_id"] in chal:
+                self.post("reject", session_id=sid, item_id=it["item_id"])
+            elif it["item_id"] == FID_A:
+                self.post("reject", **ids)                                                  # locked after three wrong entries: the only move left
+            else:
+                self.post("accept", session_id=sid, item_id=it["item_id"])
+        self.assertEqual(self.post("finish", session_id=sid).json()["result"], "PASS")
+
+    def test_an_empty_queue_is_a_pass(self):
+        self.put_doc(chips=[(FID_B, "36")], human=False, wrong=())
+        done = self.post("finish", session_id=self.session()["session_id"]).json()
+        self.assertEqual((done["challenges"], done["wrong_rejections"], done["result"]), ("0/0", "0/0", "PASS"))
+
+
+class SignIn(ReviewBase):
+    """T-096: a review session needs user id + password (same scrypt check and lock-out as /sign) and is logged."""
+
+    def start(self, user, password):
+        return self.client.post(f"/review/{self.run_id}/session", json={"user_id": user, "password": password})
+
+    def test_an_unregistered_user_is_401_and_no_session_exists(self):
+        r = self.start("mallory", "whatever-1234")
+        self.assertEqual((r.status_code, r.json()["detail"]), (401, "user id or password is wrong"))
+        self.assertNotIn("session_id", r.text)
+        self.assertEqual(self.ledger_events("REVIEW_SESSION_START"), [])
+        self.assertEqual([b["user_id"] for _r, b in self.ledger_events("SIGN_FAILED")], ["mallory"])
+
+    def test_a_wrong_password_is_401_and_a_missing_password_is_422(self):
+        self.assertEqual(self.start("alice", "not-the-password").status_code, 401)
+        self.assertEqual(self.client.post(f"/review/{self.run_id}/session", json={"user_id": "alice"}).status_code, 422)
+        self.assertEqual(self.start("alice", "x" * 1025).status_code, 400)                  # refused before any hashing, as for /sign
+
+    def test_the_lock_out_is_the_same_as_for_sign(self):
+        for _ in range(5):
+            r = self.start("alice", "wrong")
+        self.assertEqual(r.status_code, 423)
+        self.assertEqual(self.start("alice", self.PW_ALICE).status_code, 423)              # locked: even the right password is not looked at
+        self.assertEqual(self.sign(password=self.PW_ALICE).status_code, 423)               # the lock is the user's, so /sign is locked too
+
+    def test_a_good_sign_in_logs_a_session_start_and_every_review_row_carries_the_session_reference(self):
+        sess = self.session()
+        self.assertEqual(sess["session_ref"], review.public_ref(sess["session_id"]))
+        self.assertNotEqual(sess["session_ref"], sess["session_id"])
+        start = self.ledger_events("REVIEW_SESSION_START")
+        self.assertEqual([(r[2], b["run_id"], b["session_id"], b["count"]) for r, b in start], [("alice", self.run_id, sess["session_ref"], 5)])
+        self.run_bot("evidence", sess)
+        rows = self.ledger_events("REVIEW_SESSION_START", "REVIEW_BLIND", "REVIEW_ACCEPT", "REVIEW_REJECT", "REVIEW_CHALLENGE_RESULT")
+        self.assertGreaterEqual(len(rows), 8)
+        self.assertEqual({b["session_id"] for _r, b in rows}, {sess["session_ref"]})
+        for _r, b in rows:
+            self.assertNotIn(sess["session_id"], json.dumps(b))
+        self.assertNotIn(self.PW_ALICE, "\n".join(str(r) for r in core.fetch_rows(self.conn, self.table)))              # the password is in no ledger row
+
+    def test_two_sessions_have_two_references(self):
+        self.assertNotEqual(self.session()["session_ref"], self.session()["session_ref"])
+
+    def sign(self, password):
+        return self.client.post("/sign", json={"run_id": self.run_id, "record_sha256": "0" * 64, "meaning": "approve", "user_id": "alice", "password": password})
+
+
+class Masking(ReviewBase):
+    """T-096: while a review session is open on a run, /sections/{run}/doc and /facts show no value for that session's queue items (a local-demo protection)."""
+
+    def doc_values(self):
+        j = self.client.get(f"/sections/{self.run_id}/doc").json()
+        return {c["fact_id"]: c["value"] for b in j["blocks"] for c in b["content"] if c["type"] == "chip"}
+
+    def test_a_bot_that_reads_the_document_during_a_session_gets_nulls(self):
+        before = self.doc_values()
+        self.assertEqual(before[FID_B], "36")
+        sess = self.session()
+        during = self.doc_values()
+        self.assertEqual({f: during[f] for f in (FID_A, FID_B, D36, D24, FID_L)}, {f: None for f in (FID_A, FID_B, D36, D24, FID_L)})
+        self.assertNotIn("98.6", self.client.get(f"/sections/{self.run_id}/doc").text)                         # the number printed in the document is gone from the answer too
+        self.run_bot("accept_all", sess)
+        self.assertEqual(self.doc_values()[FID_B], "36")                                                     # finished: the values are back
+
+    def test_facts_show_no_value_for_a_queue_item_while_the_session_is_open(self):
+        self.assertEqual(self.client.get(f"/facts/{FID_B}?run_id={self.run_id}").json()["fact"]["value_text"], "36")
+        sess = self.session()
+        fact = self.client.get(f"/facts/{FID_B}?run_id={self.run_id}").json()["fact"]
+        self.assertIsNone(fact["value_text"])
+        self.assertEqual(fact["unit"], "months")                                                              # only the value is hidden
+        self.assertEqual(self.client.get("/facts/PDFF?run_id=" + self.run_id).json()["fact"]["value_text"], "0.15")      # a fact that is not in the queue is untouched
+        self.post("reject", session_id=sess["session_id"], item_id=FID_B)                                   # a decision does not end the session
+        self.assertIsNone(self.client.get(f"/facts/{FID_B}?run_id={self.run_id}").json()["fact"]["value_text"])
+        self.assertIn(FID_B, self.store.hidden())                                                          # /facts asks without a run id: any open session counts
+        self.assertEqual(self.store.hidden("some-other-run"), set())                                       # a session on another run hides nothing here
+
+    def test_the_review_page_still_gets_its_values(self):
+        sess = self.session()
+        by = {i["fact_id"]: i["value"] for i in sess["items"]}
+        self.assertIsNone(by[FID_A])                                                                       # blind: never a value
+        self.assertTrue(all(by[f] for f in (FID_B, D36, D24, FID_L)))
+        again = self.client.get(f"/review/{self.run_id}/queue?session_id={sess['session_id']}").json()["items"]
+        self.assertEqual({i["fact_id"]: i["value"] for i in again}, by)
+
+    def test_a_number_with_no_fact_id_is_masked_too(self):
+        self.put_doc(wrong=())
+        html = self.html.read_text(encoding="utf-8").replace("</body>", "<p>about 7 patients</p></body>")
+        self.html.write_text(html, encoding="utf-8")
+        loose = lambda: [c["value"] for b in self.client.get(f"/sections/{self.run_id}/doc").json()["blocks"] for c in b["content"] if c["type"] == "chip" and not c["fact_id"]]
+        self.assertEqual(loose(), ["7"])
+        self.session()
+        self.assertEqual(loose(), [None])
+
+
+class PlausibilityBot(ReviewBase):
+    """T-096: a bot that has only the page (no source) and flags values that look odd (decimals or distance from the median of the same unit) must catch the planted values
+    no more often than it flags normal ones. A value that looks odd gives the reviewer nothing to learn from the source."""
+
+    @staticmethod
+    def flags(items):
+        out = set()
+        by_unit = {}
+        for i in items:
+            if i["value"] is not None:
+                by_unit.setdefault(i["unit"], []).append(i)
+        for group in by_unit.values():
+            if len(group) < 2:
+                continue
+            dec = sorted(decimals(i["value"]) for i in group)[len(group) // 2]
+            vals = sorted(Decimal(i["value"]) for i in group)
+            med = vals[len(vals) // 2]
+            for i in group:
+                if decimals(i["value"]) != dec or (med != 0 and abs(Decimal(i["value"]) - med) * 5 > abs(med)):
+                    out.add(i["item_id"])
+        return out
+
+    def test_the_oddness_bot_catches_planted_values_no_better_than_it_flags_normal_ones(self):
+        real = {FID_B: "36", D36: "96.00", D24: "91.00", FID_L: "80"}
+        caught = chal_n = flagged = normal_n = flips = 0
+        for n in range(30):
+            self.store.rng = random.Random(1000 + n)
+            sess = self.session()
+            chal = set(self.store.challenge_items(sess["session_id"]))
+            odd = self.flags(sess["items"])
+            truth = self.flags([dict(i, value=real.get(i["fact_id"], i["value"])) for i in sess["items"]])          # the same page with every planted value put back
+            for it in sess["items"]:
+                if it["value"] is None:
+                    continue
+                if it["item_id"] in chal:
+                    chal_n += 1
+                    caught += it["item_id"] in odd
+                    flips += (it["item_id"] in odd) != (it["item_id"] in truth)
+                else:
+                    normal_n += 1
+                    flagged += it["item_id"] in odd
+        rate_chal, rate_normal = Decimal(caught) / chal_n, Decimal(flagged) / normal_n
+        print(f"\n[T-096] oddness bot over 30 sessions: catches {caught}/{chal_n} challenges = {rate_chal:.3f}; flags {flagged}/{normal_n} normal items = {rate_normal:.3f}; planting changed its verdict on {flips} of {chal_n}")
+        self.assertGreater(chal_n, 80)
+        # Which items are picked is random (a normal item is picked or not), so the two rates differ by sampling noise only (stderr about 0.05 here). What the planting itself does is
+        # measured by `flips`: how often putting the true value back changes the bot's verdict. It must be rare.
+        self.assertLessEqual(rate_chal, rate_normal + Decimal("0.05"), "planted values look odder than real ones")
+        self.assertLessEqual(flips * 20, chal_n, "planting changes how odd a value looks")
+
+    def test_the_old_x10_and_digit_swap_values_would_have_been_caught_by_the_same_bot(self):
+        """Independence check: the bot CAN catch odd values. A 36 shown as 360 and a 96.00 shown as 69.00 are flagged."""
+        items = [{"item_id": "a", "value": "91.00", "unit": "u"}, {"item_id": "b", "value": "96.00", "unit": "u"}, {"item_id": "c", "value": "69.00", "unit": "u"}, {"item_id": "d", "value": "910.0", "unit": "u"}]
+        self.assertTrue({"c", "d"} <= self.flags(items))
+
+
+class ConditionMissingField(unittest.TestCase):
+    """T-096: the MISSING_FIELD branch of the condition-label check has its own test."""
+
+    def test_a_condition_cell_for_a_fact_with_no_condition_at_all_fails_closed(self):
+        fact = {"attribute": "storage_low", "condition": ""}                    # a fact row with the field empty
+        r = evidence.check_highlight("condition", "20-25C CRT", "20", "M23-P8||storage_low|36", fact)       # the id has no condition between its bars either
+        self.assertEqual(r[0], evidence.CHECK_FAILED)
+        self.assertTrue(r[1].startswith(evidence.MISSING_FIELD), r[1])
+        self.assertIn("no condition", r[1])
+
+    def test_the_same_cell_passes_when_the_condition_is_there(self):
+        fact = {"attribute": "storage_low", "condition": "20-25C CRT"}
+        self.assertEqual(evidence.check_highlight("condition", "20-25C CRT", "20", "M23-P8|20-25C CRT|storage_low|36", fact)[0], evidence.PASS)
+
+    def test_a_wrong_condition_word_is_a_condition_failure_not_a_missing_field(self):
+        fact = {"attribute": "storage_low", "condition": "20-25C CRT"}
+        r = evidence.check_highlight("condition", "20-25C FRIDGE", "20", "M23-P8|20-25C CRT|storage_low|36", fact)
+        self.assertEqual(r[0], evidence.CHECK_FAILED)
+        self.assertTrue(r[1].startswith(evidence.CONDITION), r[1])
 
 
 class FoldIn(EvidenceBase):

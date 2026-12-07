@@ -87,8 +87,12 @@ class DraftRequest(BaseModel):
 
 
 class ReviewStart(BaseModel):
-    """Body of POST /review/{run_id}/session."""
+    """Body of POST /review/{run_id}/session. T-096: the reviewer signs in (same password check and lock-out as /sign); the password is never stored, logged or echoed."""
     user_id: str = Field(max_length=40)
+    password: str
+
+    def __repr__(self):
+        return f"ReviewStart(user_id={self.user_id!r}, password=***)"
 
 
 class ReviewCall(BaseModel):
@@ -301,7 +305,8 @@ def create_app(settings=None):
     def get_section_doc(run_id: str):
         evs, _rdir, doc, _snap, _cur = run_doc(run_id)
         gates = next((e[4].get("gates", {}) for e in reversed(evs) if e[3] == "VALIDATOR"), {})
-        return {"run_id": run_id, "blocks": doc["blocks"],
+        blocks = review.mask_doc(doc["blocks"], store.hidden(run_id))        # T-096: no value for a chip in the queue of an open review session (local-demo protection)
+        return {"run_id": run_id, "blocks": blocks,
                 "checklist": {"gates": {g: s(v) for g, v in sorted(gates.items())}, "chips": doc["counts"]}, "note": NOT_LOCAL_NOTE}
 
     async def read_capped(request):
@@ -381,7 +386,10 @@ def create_app(settings=None):
 
     @app.get("/facts/{fact_id:path}")
     def get_fact(fact_id: str, run_id: Optional[str] = None):
-        return {"fact_id": fact_id, "fact": {k: s(v) for k, v in find_fact(fact_id, run_id).items()}}
+        row = {k: s(v) for k, v in find_fact(fact_id, run_id).items()}
+        if fact_id in store.hidden():                                         # T-096: a fact in the queue of an open review session shows no value
+            row.update({k: None for k in ("value_text", "value") if k in row})
+        return {"fact_id": fact_id, "fact": row}
 
     @app.get("/sources/{fact_id:path}")
     def get_source(fact_id: str, run_id: Optional[str] = None):
@@ -468,10 +476,31 @@ def create_app(settings=None):
             return evidence.describe(fid, row, evidence_files(), evidence_pdfs(), rows.get, column, stat[0] if stat else None).get("check")
         return check_of
 
-    def review_log(run_id, user_id, event_type, payload):
+    def check_login(conn, k, user_id, password, what, run_id):
+        """The sign-in check used by /sign and by a review session: lock-out first (even the right password is not looked at), then the scrypt password check.
+        Returns the user's printed name. A wrong or unknown user = 401 and a SIGN_FAILED row; the 5th wrong try inside the window = 423 and a SIGN_LOCKED row. Nothing here stores or echoes the password."""
+        uid = safe_user(user_id)
+        now = cfg.clock()
+        locked_until, fails = lock_state(core.fetch_rows(conn, cfg.table), uid, now)
+        if locked_until:
+            log.info("%s refused: user %s is locked", what, uid)
+            raise HTTPException(423, f"user is locked until {locked_until.isoformat(timespec='seconds')} after too many wrong passwords")
+        name = users.check_password(conn, user_id, password, cfg.users_table)
+        if name is None:
+            stamp = now.isoformat(timespec="microseconds")
+            core.append(conn, k, "api", ledger_run.SIGN_FAILED, {"user_id": uid, "reason": "BAD_USER_OR_PASSWORD", "attempt": fails + 1}, cfg.table, ts=stamp)
+            log.info("%s refused: bad user or password (user %s, run %s)", what, uid, run_id)
+            if fails + 1 >= MAX_FAILS:
+                core.append(conn, k, "api", ledger_run.SIGN_LOCKED, {"user_id": uid, "reason": f"{MAX_FAILS}_FAILED_ATTEMPTS", "minutes": 15}, cfg.table, ts=stamp)
+                raise HTTPException(423, "too many wrong passwords: user is locked for 15 minutes")
+            raise HTTPException(401, "user id or password is wrong")
+        return name
+
+    def review_log(run_id, user_id, event_type, sid, payload):
+        """One REVIEW_* ledger row. Every one carries `session_id` = the session's public reference (a hash), never the id that works as a key."""
         conn = cfg.connect()
         try:
-            core.append(conn, key(), user_id, event_type, {"run_id": run_id, **payload}, cfg.table)
+            core.append(conn, key(), user_id, event_type, {"run_id": run_id, "session_id": review.public_ref(sid), **payload}, cfg.table)
         finally:
             conn.close()
 
@@ -480,11 +509,19 @@ def create_app(settings=None):
         review_run(run_id)
         if not _SAFE_ID.match(req.user_id):
             raise HTTPException(400, "user id has characters that are not allowed")
+        if len(req.password) > users.MAX_PASSWORD:                           # before any hashing
+            raise HTTPException(400, f"password is longer than {users.MAX_PASSWORD} characters")
+        conn = cfg.connect()
+        try:
+            check_login(conn, key(), req.user_id, req.password, "review start", run_id)      # T-096: an unregistered user or a wrong password = 401, lock-out as for /sign
+        finally:
+            conn.close()
         _evs, _rdir, doc, snapshot, _cur = run_doc(run_id)
         items = review.build_queue(doc["blocks"], snapshot, review_check(snapshot))
         sid = store.start(run_id, req.user_id, items)
+        review_log(run_id, req.user_id, ledger_run.REVIEW_SESSION_START, sid, {"count": len(items)})
         log.info("review session started: run %s, %s items", run_id, len(items))
-        return {"run_id": run_id, "session_id": sid, "items": store.public_items(sid, run_id), "count": str(len(items)), "note": NOT_LOCAL_NOTE}
+        return {"run_id": run_id, "session_id": sid, "session_ref": review.public_ref(sid), "items": store.public_items(sid, run_id), "count": str(len(items)), "note": NOT_LOCAL_NOTE}
 
     @app.get("/review/{run_id}/queue")
     def get_review_queue(run_id: str, session_id: str):
@@ -511,7 +548,7 @@ def create_app(settings=None):
             match, left = store.blind(req.session_id, run_id, req.item_id, req.typed, g[0])
         except review.ReviewError as e:
             raise review_fail(e)
-        review_log(run_id, sess["user_id"], ledger_run.REVIEW_BLIND, {"fact_id": item["fact_id"], "match": match, "typed": req.typed.strip()[:100]})
+        review_log(run_id, sess["user_id"], ledger_run.REVIEW_BLIND, req.session_id, {"fact_id": item["fact_id"], "match": match, "typed": req.typed.strip()[:100]})
         return {"match": match, "tries_left": str(left)}
 
     def decide(run_id, req, action, event_type):
@@ -521,7 +558,7 @@ def create_app(settings=None):
             item = store.decide(req.session_id, run_id, req.item_id, action)
         except review.ReviewError as e:
             raise review_fail(e)
-        review_log(run_id, sess["user_id"], event_type, {"item_id": item["item_id"], "fact_id": item["fact_id"]})
+        review_log(run_id, sess["user_id"], event_type, req.session_id, {"item_id": item["item_id"], "fact_id": item["fact_id"]})
         return {"decided": action}
 
     @app.post("/review/{run_id}/accept")
@@ -540,7 +577,8 @@ def create_app(settings=None):
             out = store.finish(req.session_id, run_id)
         except review.ReviewError as e:
             raise review_fail(e)
-        review_log(run_id, sess["user_id"], ledger_run.REVIEW_CHALLENGE_RESULT, {"session_id": req.session_id, "caught": int(out["caught"]), "total": int(out["total"])})
+        review_log(run_id, sess["user_id"], ledger_run.REVIEW_CHALLENGE_RESULT, req.session_id,
+                   {"caught": int(out["caught"]), "total": int(out["total"]), "wrong": int(out["wrong"]), "normal": int(out["normal"]), "result": out["result"]})
         return out
 
     @app.get("/review/{run_id}/summary")
@@ -579,20 +617,7 @@ def create_app(settings=None):
         conn = cfg.connect()
         try:
             k = key()
-            now = cfg.clock()
-            locked_until, fails = lock_state(core.fetch_rows(conn, cfg.table), uid, now)
-            if locked_until:                                                 # locked: even the right password is not looked at
-                log.info("sign refused: user %s is locked", uid)
-                raise HTTPException(423, f"user is locked until {locked_until.isoformat(timespec='seconds')} after too many wrong passwords")
-            name = users.check_password(conn, req.user_id, req.password, cfg.users_table)
-            if name is None:                                                 # every time: the password is re-checked on each signature
-                stamp = now.isoformat(timespec="microseconds")
-                core.append(conn, k, "api", ledger_run.SIGN_FAILED, {"user_id": uid, "reason": "BAD_USER_OR_PASSWORD", "attempt": fails + 1}, cfg.table, ts=stamp)
-                log.info("sign refused: bad user or password (user %s, run %s)", uid, req.run_id)
-                if fails + 1 >= MAX_FAILS:
-                    core.append(conn, k, "api", ledger_run.SIGN_LOCKED, {"user_id": uid, "reason": f"{MAX_FAILS}_FAILED_ATTEMPTS", "minutes": 15}, cfg.table, ts=stamp)
-                    raise HTTPException(423, "too many wrong passwords: user is locked for 15 minutes")
-                raise HTTPException(401, "user id or password is wrong")
+            name = check_login(conn, k, req.user_id, req.password, "sign", req.run_id)      # every time: the password is re-checked on each signature
             evs = need_run(conn, req.run_id)
             render = render_of(evs)
             if render is None:
