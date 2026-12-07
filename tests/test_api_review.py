@@ -2,15 +2,19 @@
 import json
 import logging
 import random
+import re
 import unittest
 from decimal import Decimal
+from unittest import mock
 
+from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 
-from ectd_engine.api import evidence, review
+from ectd_engine.api import evidence, review, section_doc
 from ectd_engine.api.app import create_app
 from ectd_engine.ledger import core
-from tests.test_api_evidence import EvidenceBase, FID_A, FID_B, FID_D, FID_H, FID_L
+from ectd_engine.summary import crosscheck as X
+from tests.test_api_evidence import EveryChipOpens, EvidenceBase, FID_A, FID_B, FID_D, FID_H, FID_L
 
 D36, D24 = "D36", "D24"
 REVIEW_CHIPS = [(FID_B, "36"), (D36, "96.00"), (D24, "91.00"), (FID_L, "80")]          # four chips in the HUMAN REVIEW block: not blind (risk 60), each opens a value or limit cell
@@ -591,15 +595,35 @@ class PlausibilityBot(ReviewBase):
                     out.add(i["item_id"])
         return out
 
-    def test_the_oddness_bot_catches_planted_values_no_better_than_it_flags_normal_ones(self):
+    @staticmethod
+    def mad_flags(items):
+        """T-097: flags a value that is more than 3 x MAD (median absolute deviation) from the median of its unit group."""
+        out, by_unit = set(), {}
+        for i in items:
+            if i["value"] is not None:
+                by_unit.setdefault(i["unit"], []).append(i)
+        for group in by_unit.values():
+            if len(group) < 3:
+                continue
+            vals = sorted(Decimal(i["value"]) for i in group)
+            med = vals[len(vals) // 2]
+            devs = sorted(abs(v - med) for v in vals)
+            mad = devs[len(devs) // 2]
+            for i in group:
+                if abs(Decimal(i["value"]) - med) > 3 * mad:
+                    out.add(i["item_id"])
+        return out
+
+    def bot_rates(self, bot):
+        """30 sessions with different random choices: (challenge catch rate, normal flag rate, flips, challenges seen). `flips` = how often putting the true value back changes the bot's verdict."""
         real = {FID_B: "36", D36: "96.00", D24: "91.00", FID_L: "80"}
         caught = chal_n = flagged = normal_n = flips = 0
         for n in range(30):
             self.store.rng = random.Random(1000 + n)
             sess = self.session()
             chal = set(self.store.challenge_items(sess["session_id"]))
-            odd = self.flags(sess["items"])
-            truth = self.flags([dict(i, value=real.get(i["fact_id"], i["value"])) for i in sess["items"]])          # the same page with every planted value put back
+            odd = bot(sess["items"])
+            truth = bot([dict(i, value=real.get(i["fact_id"], i["value"])) for i in sess["items"]])          # the same page with every planted value put back
             for it in sess["items"]:
                 if it["value"] is None:
                     continue
@@ -610,7 +634,10 @@ class PlausibilityBot(ReviewBase):
                 else:
                     normal_n += 1
                     flagged += it["item_id"] in odd
-        rate_chal, rate_normal = Decimal(caught) / chal_n, Decimal(flagged) / normal_n
+        return Decimal(caught) / chal_n, Decimal(flagged) / normal_n, flips, chal_n, (caught, flagged, normal_n)
+
+    def test_the_oddness_bot_catches_planted_values_no_better_than_it_flags_normal_ones(self):
+        rate_chal, rate_normal, flips, chal_n, (caught, flagged, normal_n) = self.bot_rates(self.flags)
         print(f"\n[T-096] oddness bot over 30 sessions: catches {caught}/{chal_n} challenges = {rate_chal:.3f}; flags {flagged}/{normal_n} normal items = {rate_normal:.3f}; planting changed its verdict on {flips} of {chal_n}")
         self.assertGreater(chal_n, 80)
         # Which items are picked is random (a normal item is picked or not), so the two rates differ by sampling noise only (stderr about 0.05 here). What the planting itself does is
@@ -618,10 +645,211 @@ class PlausibilityBot(ReviewBase):
         self.assertLessEqual(rate_chal, rate_normal + Decimal("0.05"), "planted values look odder than real ones")
         self.assertLessEqual(flips * 20, chal_n, "planting changes how odd a value looks")
 
+    def test_the_3_x_mad_bot_catches_planted_values_no_better_than_it_flags_normal_ones(self):
+        rate_chal, rate_normal, flips, chal_n, (caught, flagged, normal_n) = self.bot_rates(self.mad_flags)
+        print(f"\n[T-097] 3xMAD bot over 30 sessions: catches {caught}/{chal_n} challenges = {rate_chal:.3f}; flags {flagged}/{normal_n} normal items = {rate_normal:.3f}; planting changed its verdict on {flips} of {chal_n}")
+        self.assertGreater(chal_n, 80)
+        self.assertLessEqual(rate_chal, rate_normal + Decimal("0.05"), "planted values look odder than real ones")
+        self.assertLessEqual(flips * 20, chal_n, "planting changes how odd a value looks")
+
+    def test_the_mad_bot_can_catch_an_odd_value(self):
+        """Independence check: the bot CAN fire (a value far outside its group is flagged, a value inside it is not)."""
+        items = [{"item_id": k, "value": v, "unit": "u"} for k, v in (("a", "91.00"), ("b", "92.00"), ("c", "93.00"), ("d", "94.00"), ("e", "910.0"))]
+        self.assertEqual(self.mad_flags(items), {"e"})
+
     def test_the_old_x10_and_digit_swap_values_would_have_been_caught_by_the_same_bot(self):
         """Independence check: the bot CAN catch odd values. A 36 shown as 360 and a 96.00 shown as 69.00 are flagged."""
         items = [{"item_id": "a", "value": "91.00", "unit": "u"}, {"item_id": "b", "value": "96.00", "unit": "u"}, {"item_id": "c", "value": "69.00", "unit": "u"}, {"item_id": "d", "value": "910.0", "unit": "u"}]
         self.assertTrue({"c", "d"} <= self.flags(items))
+
+
+class SiblingChallenges(unittest.TestCase):
+    """T-097: a planted value is chosen from the item's own sibling distribution (same attribute, same decimals), inside the sibling range, never the true value."""
+
+    def test_the_wrong_value_is_inside_the_range_of_its_siblings_and_never_the_true_value(self):
+        for n in range(200):
+            wrong = review.perturb("96.00", random.Random(n), "", ["91.00", "93.50", "96.00"])
+            self.assertIsNotNone(wrong)
+            self.assertNotEqual(wrong, "96.00")
+            self.assertTrue(Decimal("91.00") <= Decimal(wrong) <= Decimal("96.00"), wrong)
+            self.assertEqual(len(wrong.split(".")[1]), 2)                                  # same decimals
+
+    def test_siblings_with_other_decimals_still_give_the_range_but_the_planted_value_keeps_the_true_decimals(self):
+        for n in range(50):
+            wrong = review.perturb("96.00", random.Random(n), "", ["91.0", "95"])
+            self.assertTrue(Decimal("91") <= Decimal(wrong) < Decimal("96") and len(wrong.split(".")[1]) == 2, wrong)
+
+    def test_no_siblings_or_only_the_same_value_leave_the_ten_percent_band(self):
+        for sibs in (["96.00"], [], ["abc"]):
+            wrong = review.perturb("96.00", random.Random(1), "", sibs)
+            self.assertTrue(Decimal("86.40") <= Decimal(wrong) <= Decimal("105.60") and wrong != "96.00", (sibs, wrong))
+
+    def test_a_limit_still_clamps_a_sibling_value(self):
+        for n in range(100):
+            wrong = review.perturb("96.00", random.Random(n), "NLT 95", ["91.00", "99.00"])
+            self.assertTrue(Decimal("95") <= Decimal(wrong) <= Decimal("99.00") and wrong != "96.00", wrong)
+
+    def test_the_queue_hands_every_item_the_siblings_of_its_attribute(self):
+        row = lambda attribute, unit, value: {"attribute": attribute, "unit": unit, "value_text": value, "kind": "public", "condition": "", "test": ""}
+        snapshot = {"A": row("dissolution", "%", "96.00"), "B": row("dissolution", "%", "91.00"), "C": row("dissolution", "mg", "5.00"), "D": row("assay", "%", "98.5")}
+        blocks = [{"id": "b", "content": [{"type": "chip", "fact_id": "A", "label": "x", "unit": "%", "value": "96.00", "state": "STALE", "reason": ""}]}]
+        item = review.build_queue(blocks, snapshot, lambda f: None)[0]
+        self.assertEqual(item["siblings"], ["91.00"])                                       # not itself, not another unit, not another attribute
+        self.assertTrue({"siblings", "truth", "limit_text"}.isdisjoint(store_item_keys()))
+
+
+def store_item_keys():
+    """The keys a page item has (the planted-value helpers of an item are never among them)."""
+    s = review.ReviewStore()
+    item = {"item_id": "A", "fact_id": "A", "kind": "fact", "label": "x", "unit": "%", "value": "96.00", "reasons": ["STALE"], "risk": 70, "blind": False, "location": {},
+            "siblings": ["91.00"], "truth": "96.00", "limit_text": ""}
+    sid = s.start("r", "u", [item])
+    return s.public_items(sid, "r")[0]
+
+
+class RouteWalk(ReviewBase):
+    """T-097: while a session is open, every GET route of the app (found by walking app.routes, so a route added later is covered) is called; none may show a queue item's value.
+    Only /evidence, /sources (and the review page's own /review routes) are allowed to."""
+    PARAMS = {"fact_id": FID_B, "file_id": "TESTPDF"}
+
+    def url_of(self, route, sid):
+        names = {"run_id": self.run_id, **self.PARAMS}
+        path = re.sub(r"\{(\w+)(?::\w+)?\}", lambda m: names.get(m.group(1), "x"), route.path)
+        query = {"run_id": self.run_id, "session_id": sid}
+        asked = [q.name for q in route.dependant.query_params if q.name in query]
+        return path + ("?" + "&".join(f"{n}={query[n]}" for n in asked) if asked else "")
+
+    def secret_values(self):
+        return {str(v).strip() for s in self.store._sessions.values() for i in s["items"] for v in (i["value"], i.get("truth")) if v}
+
+    @staticmethod
+    def leaks_in(data, values, ids):
+        """Where in an answer a leaf is a queue value: equal to it, or (a decimal or 4+ characters) standing alone in a text. A fact id holding a number is not a leak."""
+        found = []
+
+        def walk(node, where):
+            if isinstance(node, dict):
+                for k, x in node.items():
+                    walk(x, f"{where}.{k}")
+            elif isinstance(node, list):
+                for n, x in enumerate(node):
+                    walk(x, f"{where}[{n}]")
+            elif isinstance(node, str) and node not in ids:
+                for v in values:
+                    if node.strip() == v or (("." in v or len(v) >= 4) and re.search(r"(?<![\w.])" + re.escape(v) + r"(?![\w]|\.\d)", node)):
+                        found.append(where)
+        walk(data, "$")
+        return found
+
+    def walk(self):
+        sess = self.session()
+        values, ids = self.secret_values(), self.store.hiding()[0]
+        called, skipped, leaks = 0, 0, []
+        for route in [r for r in self.client.app.routes if isinstance(r, APIRoute) and "GET" in r.methods]:
+            url = self.url_of(route, sess["session_id"])
+            if url.startswith(review.SHOWS_VALUES):
+                skipped += 1
+                continue
+            r = self.client.get(url)
+            called += 1
+            if "json" in r.headers.get("content-type", ""):
+                leaks += [(route.path, where) for where in self.leaks_in(r.json(), values, ids)]
+        return called, skipped, leaks
+
+    def test_no_get_route_shows_a_queue_value_while_a_session_is_open(self):
+        called, skipped, leaks = self.walk()
+        print(f"\n[T-097] route walk: {called} GET routes called, {skipped} allow-listed (evidence, sources, review page), {len(leaks)} leaks")
+        self.assertGreaterEqual(called, 8)
+        self.assertEqual(leaks, [])
+
+    def test_the_walk_fires_when_the_mask_is_removed_from_one_route(self):
+        """Planted: the mask is switched off for /verdicts only. The walk must find the leak there and nowhere else."""
+        real = review.mask_response
+        with mock.patch.object(review, "mask_response", side_effect=lambda path, *a: a[0] if path.startswith("/verdicts") else real(path, *a)):
+            _called, _skipped, leaks = self.walk()
+        self.assertTrue(leaks, "the walk did not notice the unmasked route")
+        self.assertEqual({p for p, _w in leaks}, {"/verdicts/{run_id}"})
+
+    def test_without_any_mask_the_walk_finds_leaks_on_several_routes(self):
+        with mock.patch.object(review, "mask_response", side_effect=lambda path, data, *a: data):
+            _called, _skipped, leaks = self.walk()
+        self.assertGreaterEqual(len({p for p, _w in leaks}), 3, leaks)
+
+    def test_a_route_added_later_is_masked_without_any_change(self):
+        app = create_app(self.settings)
+
+        @app.get("/zz-later/{run_id}")
+        def later(run_id: str):
+            return {"fact_id": FID_B, "value_text": "36", "month": "36", "note": "assay was 98.5 percent", "numbers": ["96.00"], "other": "unrelated"}
+
+        client = TestClient(app)
+        self.assertEqual(client.get("/zz-later/x").json()["value_text"], "36")                # no session: untouched
+        self.session()
+        j = client.get("/zz-later/x").json()
+        self.assertEqual((j["value_text"], j["month"], j["note"], j["numbers"]), (None, None, None, None))
+        self.assertEqual((j["fact_id"], j["other"]), (FID_B, "unrelated"))
+
+    def test_the_allow_list_still_shows_the_source(self):
+        self.session()
+        j = self.client.get(f"/evidence/{FID_A}?run_id={self.run_id}").json()
+        self.assertEqual(j["cell_text"], "98.5")
+        self.assertEqual(self.client.get(f"/sources/{FID_B}?run_id={self.run_id}").json()["cells"]["value"], "36")
+
+    def test_a_post_answer_is_masked_too(self):
+        """The draft-text answer holds chips with values: one layer covers POST as well as GET."""
+        self.session()
+        blocks = [{"id": "b0", "type": "paragraph", "parts": [{"t": "text", "text": "Assay "}, {"t": "chip", "fact_id": FID_A}, {"t": "text", "text": " and dissolution "}, {"t": "chip", "fact_id": D36}]}]
+        r = self.client.post(f"/sections/{self.run_id}/draft-text", json={"blocks": blocks, "dry_run": True})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertIn(FID_A, r.text)                                                      # the answer still names its chips
+        self.assertNotIn("98.5", r.text)
+        self.assertNotIn("96.00", r.text)
+
+
+class RealRunBlind(unittest.TestCase):
+    """T-097: the blind path on the real latest run. The clean run has an empty queue, so items are forced: two facts fail their highlight check (risk 80, blind), the other plain-number facts are marked extrapolated (risk 50)."""
+
+    def test_forced_items_of_the_real_run_follow_the_blind_rules(self):
+        render = EveryChipOpens().latest_run()
+        snapshot = json.loads((render.parent / "graph_snapshot.json").read_text(encoding="utf-8"))
+        doc = section_doc.build_doc(render, snapshot, snapshot)
+        chips = {c["fact_id"] for b in doc["blocks"] for c in b["content"] if c["type"] == "chip" and c["fact_id"]}
+        usable = sorted(f for f in chips if f in snapshot and review.limit_applies(f, snapshot[f]) and re.fullmatch(r"-?\d+(?:\.\d+)?", str(snapshot[f].get("value_text") or "")))
+        self.assertGreaterEqual(len(usable), 5, "the real run should have plain number facts to force")
+        forced_blind, forced_plain = set(usable[:2]), set(usable[2:])
+        forced = {k: dict(v, extrapolated="yes") if k in forced_plain else v for k, v in snapshot.items()}
+        items = review.build_queue(doc["blocks"], forced, lambda f: evidence.CHECK_FAILED if f in forced_blind else evidence.PASS)
+        self.assertEqual({i["fact_id"] for i in items if i["blind"]}, forced_blind)
+        self.assertEqual({i["fact_id"] for i in items if not i["blind"]}, forced_plain)
+
+        store = review.ReviewStore(random.Random(7))
+        sid = store.start("real", "alice", items)
+        shown = {i["item_id"]: i for i in store.public_items(sid, "real")}
+        challenges = set(store.challenge_items(sid))
+        self.assertEqual(len(challenges), min(3, len(forced_plain)))
+        for it in items:
+            truth = X._graph_fact(forced, it["fact_id"])[0]
+            if it["blind"]:
+                self.assertIsNone(shown[it["item_id"]]["value"], "a blind item shows no value")
+                self.assertFalse(store.blind(sid, "real", it["item_id"], truth + "1", truth)[0])
+                self.assertTrue(store.blind(sid, "real", it["item_id"], truth, truth)[0])
+            elif it["item_id"] in challenges:
+                wrong, true = shown[it["item_id"]]["value"], Decimal(truth)
+                self.assertNotEqual(wrong, truth)
+                self.assertEqual(decimals(wrong), decimals(truth))
+                same = [Decimal(t) for t in it["siblings"] if re.fullmatch(r"-?\d+(?:\.\d+)?", t) and Decimal(t) != true]
+                band = (min(true * Decimal("0.9"), true * Decimal("1.1")), max(true * Decimal("0.9"), true * Decimal("1.1")))
+                span = (min(same + [true]), max(same + [true])) if same else band          # the sibling range; the 10% band only when the siblings leave no room
+                self.assertTrue(span[0] <= Decimal(wrong) <= span[1] or band[0] <= Decimal(wrong) <= band[1], (wrong, truth, span, band))
+            else:
+                self.assertEqual(shown[it["item_id"]]["value"], truth)
+        masked = review.mask_response("/sections/real/doc", {"blocks": doc["blocks"]}, *store.hiding())
+        values = {c["fact_id"]: c["value"] for b in masked["blocks"] for c in b["content"] if c["type"] == "chip"}
+        self.assertTrue(all(values[f] is None for f in forced_blind | forced_plain))
+        for it in items:                                                   # a reader of the source decides correctly: accept the true ones, reject the planted ones
+            store.decide(sid, "real", it["item_id"], "reject" if it["item_id"] in challenges else "accept")
+        self.assertEqual(store.finish(sid, "real")["result"], "PASS")
+        print(f"\n[T-097] real run, forced blind: {len(forced_blind)} blind + {len(forced_plain)} plain items; blind entry, planted range and masking hold; PASS")
 
 
 class ConditionMissingField(unittest.TestCase):
@@ -637,6 +865,23 @@ class ConditionMissingField(unittest.TestCase):
     def test_the_same_cell_passes_when_the_condition_is_there(self):
         fact = {"attribute": "storage_low", "condition": "20-25C CRT"}
         self.assertEqual(evidence.check_highlight("condition", "20-25C CRT", "20", "M23-P8|20-25C CRT|storage_low|36", fact)[0], evidence.PASS)
+
+    def test_a_condition_that_is_not_a_range_still_compares_the_label(self):
+        """T-097 planted: the fact's condition is 25C/60%RH (no range), the cell says 20-25C CRT: the label CRT is not the fact's, so the check fails (before, it passed silently)."""
+        fid = "M23-P8|25C/60%RH|storage_low|36"
+        for fact in ({"attribute": "storage_low", "condition": "25C/60%RH"}, {"attribute": "storage_low"}):          # the condition from the fact row, and from inside the id
+            r = evidence.check_highlight("condition", "20-25C CRT", "20", fid, fact)
+            self.assertEqual(r[0], evidence.CHECK_FAILED, fact)
+            self.assertTrue(r[1].startswith(evidence.CONDITION), r[1])
+        self.assertEqual(evidence.check_highlight("condition", "20-25C", "20", fid, {"attribute": "storage_low", "condition": "25C/60%RH"})[0], evidence.PASS)      # no word on either side
+        self.assertEqual(evidence.check_highlight("condition", "20-25C CRT", "20", fid, {"attribute": "storage_low", "condition": "25C CRT"})[0], evidence.PASS)   # the same word on both
+
+    def test_an_unreadable_condition_is_a_missing_field(self):
+        """T-097 planted: a condition that is neither a range nor a plain storage condition cannot be compared: MISSING_FIELD, never a pass."""
+        for text in ("see protocol", "??", "25C/60%RH; 40C/75%RH", "20-"):
+            r = evidence.check_highlight("condition", "20-25C CRT", "20", "M23-P8|x|storage_low|36", {"attribute": "storage_low", "condition": text})
+            self.assertEqual(r[0], evidence.CHECK_FAILED, text)
+            self.assertTrue(r[1].startswith(evidence.MISSING_FIELD), (text, r[1]))
 
     def test_a_wrong_condition_word_is_a_condition_failure_not_a_missing_field(self):
         fact = {"attribute": "storage_low", "condition": "20-25C CRT"}

@@ -1,6 +1,7 @@
 """The review queue: which items need a human, how risky each is (an integer table), blind entry, and hidden challenge items. All logic is here; the web page only shows it."""
 import hashlib
 import random
+import re
 import secrets
 import threading
 from decimal import Decimal, InvalidOperation
@@ -29,7 +30,6 @@ MAX_STEPS = 50                # a planted wrong value is the true value moved by
 CHALLENGES_PER_SESSION = 3    # hidden wrong values per review session
 BLIND_MAX_TRIES = 3           # wrong typed values per item and session before it is locked
 MAX_SESSIONS = 500            # sessions kept in memory; the oldest goes first
-MASKED_REASON = "details are hidden while a review session is open on this run"
 CHIP_STATE_REASONS =("MISMATCH", "UNTRACED", "STALE", HUMAN_REVIEW, "DRAFT_UNCHECKED")
 
 
@@ -117,15 +117,48 @@ def chip_keys(doc_blocks):
                 loose += 1
 
 
-def mask_doc(blocks, hidden):
-    """A copy of the blocks where the chips named in `hidden` (item ids) have value None and a reason that names no value (a MISMATCH reason quotes both numbers).
-    Used while a review session is open (a local-demo protection)."""
-    keys = {id(c): k for c, k in chip_keys(blocks)}
-    out = []
-    for block in blocks:
-        content = [dict(c, value=None, reason=MASKED_REASON if c.get("reason") else "") if keys.get(id(c)) in hidden else c for c in block["content"]]
-        out.append(dict(block, content=content))
-    return out
+# ---------- the one masking layer (T-097) ----------
+# While a review session is open, EVERY JSON answer goes through mask_response (the app calls it in one middleware, never per route). Only the routes in SHOWS_VALUES
+# may show a source value: /evidence and /sources are where a reviewer reads the source, /review is the review page itself (it shows exactly what the page needs).
+SHOWS_VALUES = ("/evidence/", "/evidence-file/", "/sources/", "/review/")
+DERIVED_KEYS = frozenset({"value", "value_text", "month", "numbers", "text", "number", "v23", "v32_graph", "v32_saved", "typed"})      # fields that hold or repeat a value
+_TOKEN_BEFORE, _TOKEN_AFTER = r"(?<![\w.|:/\-])", r"(?![\w|:/\-]|\.\d)"      # a value standing alone: not inside a longer number, a date, a time or a fact id
+
+
+def _distinctive(text):
+    """A value that is safe to hide wherever it stands alone: a decimal or 4+ characters. A short whole number ("36") is hidden only next to its fact id, under a value field, or inside a text."""
+    return "." in text or len(text) >= 4
+
+
+def _scrub(node, ids, rx, values, tied, key):
+    if isinstance(node, dict):
+        tied = tied or any(isinstance(x, str) and x in ids for x in node.values())          # this object names a queue item: every value field in it (and below it) is derived from it
+        return {k: _scrub(x, ids, rx, values, tied, k) for k, x in node.items()}
+    if isinstance(node, list):
+        return None if key in DERIVED_KEYS and tied else [_scrub(x, ids, rx, values, tied, key) for x in node]
+    if isinstance(node, bool) or node is None:
+        return node
+    if isinstance(node, str):
+        whole = node.strip()
+        if node in ids:
+            return node
+        if key in DERIVED_KEYS and (tied or whole in values or rx.search(node)):
+            return None
+        if rx.search(node):
+            return node if whole in values and not _distinctive(whole) else None
+        return node
+    return None if key in DERIVED_KEYS and tied else node
+
+
+def mask_response(path, data, ids, values):
+    """The JSON answer of one call with every value of an open session's queue removed (null). `ids` = item and fact ids, `values` = the shown and the true value texts.
+    A leaf becomes null when it sits in a value field of an object that names a queue item, or equals a value, or is a text that contains one (as a standalone number).
+    No route is named here except the allow-list: a route added later is masked without a change."""
+    if path.startswith(SHOWS_VALUES) or not values:
+        return data
+    ordered = sorted(values, key=len, reverse=True)
+    rx = re.compile(_TOKEN_BEFORE + "(?:" + "|".join(re.escape(v) for v in ordered) + ")" + _TOKEN_AFTER)
+    return _scrub(data, ids, rx, values, False, None)
 
 
 def build_queue(doc_blocks, snapshot, check_of):
@@ -152,13 +185,21 @@ def build_queue(doc_blocks, snapshot, check_of):
             it["reasons"].update(limit_reasons(it["row"], g[0], fid))
         if is_extrapolated(it["row"]):
             it["reasons"].add("EXTRAPOLATED")
+    by_attribute = {}                                                     # the sibling distribution: values of the same attribute and unit, whatever the condition or month
+    for fid, row in snapshot.items():
+        if isinstance(row, dict) and row.get("attribute") and limit_applies(fid, row) and row.get("value_text") not in (None, ""):
+            by_attribute.setdefault((str(row["attribute"]), str(row.get("unit") or "")), []).append((fid, str(row["value_text"])))
     items = []
     for it in found.values():
         if not it["reasons"]:
             continue
         reasons = sorted(it["reasons"], key=lambda r: (-RISK_TABLE[r], r))
         risk = sum(RISK_TABLE[r] for r in reasons)
-        items.append({"item_id": it["item_id"], "fact_id": it["fact_id"], "kind": it["kind"], "label": it["label"], "unit": it["unit"], "value": it["value"],
+        row, fid = it["row"] or {}, it["fact_id"]
+        sibs = [t for f, t in by_attribute.get((str(row.get("attribute") or ""), str(row.get("unit") or "")), []) if f != fid] if fid and row.get("attribute") else []
+        truth = X._graph_fact(snapshot, fid) if fid else None
+        items.append({"siblings": sibs, "truth": truth[0] if truth else None, "item_id": it["item_id"],  # siblings and truth: for the planted value and the masking only; never sent to the page
+                      "fact_id": it["fact_id"], "kind": it["kind"], "label": it["label"], "unit": it["unit"], "value": it["value"],
                       "reasons": reasons, "risk": risk, "blind": bool(it["fact_id"]) and risk >= BLIND_THRESHOLD, "location": location_of(it["row"]),
                       "limit_text": str((it["row"] or {}).get("limit_text") or "") if limit_applies(it["fact_id"], it["row"]) else ""})      # limit_text: used only to keep a planted value in range; never sent to the page
     items.sort(key=lambda i: (-i["risk"], i["item_id"]))
@@ -171,39 +212,54 @@ def _digit_count(text):
     return sum(ch.isdigit() for ch in text)
 
 
-def perturb(value_text, rng, limit_text=""):
+def perturb(value_text, rng, limit_text="", siblings=()):
     """A deliberately wrong version of a number that looks exactly like a real one, or None when there is no such value.
     Same decimals, same digit count, same sign (the unit is not touched: the page shows the item's own unit). The value moves by 1..MAX_STEPS units of its last decimal and stays
-    plausible: inside the spec range when the fact has one (a two-sided limit; a one-sided limit also keeps the BAND_PERCENT band), else within BAND_PERCENT of the true value.
-    No digit swap and no x10: those look odd, and a test of the eye for oddness is not a test of reading the source. Decimal only, never a float."""
+    plausible. First choice: inside the range of its siblings (the other facts of the same attribute and unit), and inside the spec range when it has one.
+    If the siblings leave no room (none, or all equal), within BAND_PERCENT of the true value instead (a two-sided spec range replaces that band; a one-sided limit also keeps the value on its side).
+    Never equal to the true value. No digit swap and no x10: those look odd, and a test of the eye for oddness is not a test of reading the source. Decimal only, never a float."""
     try:
         v = Decimal(str(value_text).strip())
     except InvalidOperation:
         return None
     if not v.is_finite() or v.as_tuple().exponent > 0:
         return None
-    width = abs(v) * BAND_PERCENT / 100
-    low, high = v - width, v + width
     try:
         limit = SF.parse_limit(limit_text)
     except ValueError:
         limit = None
-    if limit is not None:
-        if limit[0] is not None and limit[1] is not None:
-            low, high = limit                                           # the spec range replaces the 10% band
-        else:
-            low = max(low, limit[0]) if limit[0] is not None else low
-            high = min(high, limit[1]) if limit[1] is not None else high
+    sibs = []
+    for t in siblings:
+        try:
+            d = Decimal(str(t).strip())
+        except InvalidOperation:
+            continue
+        if d.is_finite():                                               # a sibling only gives the range; the planted value keeps the decimals of the true one
+            sibs.append(d)
+    width = abs(v) * BAND_PERCENT / 100
+    tries = []
+    if any(d != v for d in sibs):
+        tries.append((min(sibs + [v]), max(sibs + [v]), True))
+    tries.append((v - width, v + width, False))
     unit = Decimal(1).scaleb(v.as_tuple().exponent)                     # one unit of the last decimal
     digits = _digit_count(str(value_text).strip())
-    options = []
-    for k in range(1, MAX_STEPS + 1):
-        for sign in (1, -1):
-            c = v + sign * k * unit
-            text = format(c, "f")
-            if low <= c <= high and c.is_signed() == v.is_signed() and _digit_count(text) == digits and text != str(value_text).strip():
-                options.append(text)
-    return rng.choice(options) if options else None
+    for low, high, from_siblings in tries:
+        if limit is not None:
+            if limit[0] is not None and limit[1] is not None and not from_siblings:
+                low, high = limit                                       # the spec range replaces the 10% band
+            else:
+                low = max(low, limit[0]) if limit[0] is not None else low
+                high = min(high, limit[1]) if limit[1] is not None else high
+        options = []
+        for k in range(1, MAX_STEPS + 1):
+            for sign in (1, -1):
+                c = v + sign * k * unit
+                text = format(c, "f")
+                if low <= c <= high and c.is_signed() == v.is_signed() and _digit_count(text) == digits and text != str(value_text).strip():
+                    options.append(text)
+        if options:
+            return rng.choice(options)
+    return None
 
 
 # ---------- sessions (kept in memory on the server only) ----------
@@ -226,7 +282,7 @@ class ReviewStore:
         for p in rng.sample(eligible, len(eligible)):                    # random order; the first CHALLENGES_PER_SESSION that have a plausible wrong value are used
             if len(secret) >= CHALLENGES_PER_SESSION:
                 break
-            wrong = perturb(p["value"], rng, p.get("limit_text", ""))
+            wrong = perturb(p["value"], rng, p.get("limit_text", ""), p.get("siblings", ()))
             if wrong is not None:
                 shown[p["item_id"]] = wrong
                 secret[p["item_id"]] = secrets.token_hex(8)
@@ -333,6 +389,14 @@ class ReviewStore:
         with self._lock:
             return {k for s in self._sessions.values() if not s["finished"] and (run_id is None or s["run_id"] == run_id)
                     for i in s["items"] for k in (i["item_id"], i["fact_id"]) if k}
+
+    def hiding(self):
+        """(ids, values) of every open session on any run: the item and fact ids, and the value texts (the one the page shows and the true one). Input of mask_response."""
+        with self._lock:
+            open_items = [i for s in self._sessions.values() if not s["finished"] for i in s["items"]]
+        ids = {k for i in open_items for k in (i["item_id"], i["fact_id"]) if k}
+        values = {str(v).strip() for i in open_items for v in (i["value"], i.get("truth")) if v not in (None, "") and str(v).strip()}
+        return ids, values
 
     def challenge_ids(self, sid):
         """For tests only (they hold the store): the secret challenge tokens of a session. The app never calls this."""

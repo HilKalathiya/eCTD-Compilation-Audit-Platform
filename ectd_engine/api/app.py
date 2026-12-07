@@ -206,6 +206,22 @@ def create_app(settings=None):
     app = FastAPI(title="eCTD Evidence Engine API", description=NOT_LOCAL_NOTE)
     _facts_cache = {}
 
+    @app.middleware("http")
+    async def mask_open_sessions(request: Request, call_next):
+        """T-097: the ONE place that hides values. While a review session is open every JSON answer (any route, also one added later) goes through review.mask_response;
+        only the allow-list in review.SHOWS_VALUES is left alone. A local-demo protection, not access control."""
+        response = await call_next(request)
+        ids, values = store.hiding()
+        if not values or request.url.path.startswith(review.SHOWS_VALUES) or "application/json" not in response.headers.get("content-type", ""):
+            return response
+        body = b"".join([chunk async for chunk in response.body_iterator])
+        try:
+            data = json.loads(body)
+        except ValueError:
+            return Response(content=body, status_code=response.status_code, media_type=response.media_type)
+        headers = {k: v for k, v in response.headers.items() if k.lower() not in ("content-length", "content-type")}
+        return JSONResponse(review.mask_response(request.url.path, data, ids, values), status_code=response.status_code, headers=headers)
+
     app.add_middleware(CORSMiddleware, allow_origins=list(DEV_ORIGINS), allow_methods=["GET", "POST"], allow_headers=["Content-Type"])    # the Vite dev page only; POST is used by the editor's draft-text call (T-090)
 
     @app.exception_handler(RequestValidationError)
@@ -305,8 +321,7 @@ def create_app(settings=None):
     def get_section_doc(run_id: str):
         evs, _rdir, doc, _snap, _cur = run_doc(run_id)
         gates = next((e[4].get("gates", {}) for e in reversed(evs) if e[3] == "VALIDATOR"), {})
-        blocks = review.mask_doc(doc["blocks"], store.hidden(run_id))        # T-096: no value for a chip in the queue of an open review session (local-demo protection)
-        return {"run_id": run_id, "blocks": blocks,
+        return {"run_id": run_id, "blocks": doc["blocks"],               # no value for a queue item while a session is open: the middleware does that (T-097)
                 "checklist": {"gates": {g: s(v) for g, v in sorted(gates.items())}, "chips": doc["counts"]}, "note": NOT_LOCAL_NOTE}
 
     async def read_capped(request):
@@ -386,10 +401,7 @@ def create_app(settings=None):
 
     @app.get("/facts/{fact_id:path}")
     def get_fact(fact_id: str, run_id: Optional[str] = None):
-        row = {k: s(v) for k, v in find_fact(fact_id, run_id).items()}
-        if fact_id in store.hidden():                                         # T-096: a fact in the queue of an open review session shows no value
-            row.update({k: None for k in ("value_text", "value") if k in row})
-        return {"fact_id": fact_id, "fact": row}
+        return {"fact_id": fact_id, "fact": {k: s(v) for k, v in find_fact(fact_id, run_id).items()}}
 
     @app.get("/sources/{fact_id:path}")
     def get_source(fact_id: str, run_id: Optional[str] = None):

@@ -77,6 +77,7 @@ LIMIT_WORDS = re.compile(r"^(NLT\.?|NMT\.?|not less than|not more than)\s+(.*)$"
 WORD_DIRECTION = {"nlt": "min", "not less than": "min", "nmt": "max", "not more than": "max"}         # allowlist: limit word -> direction (a floor or a ceiling)
 KIND_DIRECTION = {"NLT": "min", "NMT": "max"}                                                         # the fact's limit_kind -> direction
 TEMP_CELL = re.compile(r"^(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?)C(?: ([A-Za-z]+))?$")                       # a storage condition such as "20-25C CRT" (whole cell, nothing left over); group 3 = the label
+PLAIN_CONDITION = re.compile(r"^\d+(?:\.\d+)?C(?:/\d+(?:\.\d+)?%RH)?(?: ([A-Za-z]+))?$")                 # a storage condition that is not a range, such as "25C/60%RH" or "25C CRT"; group 1 = the label
 TIME_CELL = re.compile(r"^([A-Za-z][A-Za-z ]*)\((\d+) min\)$")                                       # a dissolution attribute such as "Dissolution (15 min)": group 1 = the name, group 2 = the minutes
 LIMIT_DIRECTION, ATTRIBUTE, CONDITION, CONDITION_ORDER, MISSING_FIELD = "LIMIT_DIRECTION", "ATTRIBUTE", "CONDITION", "CONDITION_ORDER", "MISSING_FIELD"
 
@@ -114,9 +115,17 @@ def check_highlight(highlight, cell, expected, fact_id, fact=None):
         if fact and not stored_condition:                          # T-095: no condition at all for the fact: fail closed
             return CHECK_FAILED, f"{MISSING_FIELD}: the fact has no condition, so the cell's condition label cannot be compared"
         fm = TEMP_CELL.match(stored_condition)
-        label = (fm.group(3) or "") if fm else ""
-        if label and (m.group(3) or "") != label:
-            return CHECK_FAILED, f"{CONDITION}: the cell says {m.group(3) or 'no condition word'}, the fact's condition is {label}"
+        if not fact:
+            label, strict = "", False                                # no fact row given: only the cell is parsed
+        elif fm:
+            label, strict = fm.group(3) or "", False                 # a range such as "20-25C CRT": the label is compared only when the fact has one
+        else:
+            plain = PLAIN_CONDITION.match(stored_condition)          # T-097: a condition that is not a range ("25C/60%RH") still has a label (here none) that the cell must agree with
+            if not plain:
+                return CHECK_FAILED, f"{MISSING_FIELD}: the fact's condition cannot be read, so the cell's condition label cannot be compared"
+            label, strict = plain.group(1) or "", True
+        if (label or strict) and (m.group(3) or "") != label:
+            return CHECK_FAILED, f"{CONDITION}: the cell says {m.group(3) or 'no condition word'}, the fact's condition is {label or 'without a condition word'}"
         got = m.group(1 if end == "storage_low" else 2)
     elif highlight == "attribute":
         m = TIME_CELL.match(cell)
