@@ -1,5 +1,10 @@
 ﻿# STATE (newest first; Claude Code keeps this <= 40 lines; Hil re-uploads it to the Claude Project after each milestone)
 
+## 2026-12-07 — T-099 (C4.8: review assignments, no score oracle, realistic traps) — done (suite run in T-100)
+- **Assignment:** `python -m ectd_engine.api.review assign --run R --user U` logs `REVIEW_ASSIGNED`; values are hidden from then until a finish row names it; one finished attempt per assignment; no assignment = 409 at sign-in. `/finish` and `/summary` return only PASS or FAIL; counts live in the ledger row and the admin `report` CLI (never in `/runs`). Traps are seeded on user + fact-set hash, not run id. A wrong blind entry is a miss even if the item is then rejected.
+- **Traps:** copy the group's shape (min/max end, repeats, gap, last digit). 10 bots on the real run (66 numbers, 3 groups of 20), 300 seeds: all within 5 points (worst +4.8). Oracle bot: 0 of 3 found with PASS/FAIL only (3 of 3 when counts show). Mask: comma decimals, exponent, dict keys, glued numbers; 406 for other body types; clean 503 when the users table is missing.
+- **Flag:** TESTS REMOVED/renamed in `tests/test_api_review.py` (sibling and blind tests rewritten on purpose).
+
 ## 2026-12-07 — T-098 (C4.8: challenge items unbeatable without the source) — done (suite line last)
 - **Sessions:** one open session per user and run (a new sign-in closes the older one); traps (picks and values) are fixed per user and run by an HMAC seed, so a diff bot and a majority-vote bot over 5 sessions find nothing (both do find them when the seed changes). Items carry opaque `i-` refs, no fact id in any answer or on the page.
 - **Values:** drawn from the real sibling family (repeat rate, gap), never the true value. Four detector bots, 30 sessions: 3xMAD 1/90 vs 27/1050; nearest-median 39/90 vs 528/1050; never-repeats 53/90 vs 470/1050; always-repeats 37/90 vs 580/1050. Over 600 sessions all four are within 5 points (max +1.4).

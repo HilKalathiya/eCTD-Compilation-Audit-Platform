@@ -6,9 +6,18 @@ import secrets
 import threading
 from collections import Counter
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from fractions import Fraction
+
+import argparse
+import bisect
+import json
+import math
+import sys
 
 from ectd_engine.api import evidence
 from ectd_engine.api.section_doc import VERIFIED, HUMAN_REVIEW
+from ectd_engine.ledger import core
+from ectd_engine.ledger import run as ledger_run
 from ectd_engine.stability import facts as SF
 from ectd_engine.summary import crosscheck as X
 
@@ -126,42 +135,92 @@ SHOWS_VALUES = ("/evidence/", "/evidence-file/", "/sources/")          # T-098: 
 DERIVED_KEYS = frozenset({"value", "value_text", "month", "numbers", "text", "number", "v23", "v32_graph", "v32_saved", "typed"})      # fields that hold or repeat a value
 # Which forms of a number the mask recognises. Each rule can be switched off ONLY by a test (to show the independent route walk notices): a number after "-" (a range, a minus sign),
 # after "/", after "+" or "±", a JSON number (not a string), and the same number written with other trailing zeros (98.5 = 98.50).
-MASK_RULES = {"dash": True, "slash": True, "plus": True, "json_number": True, "trailing_zero": True}
-_NUMBER = re.compile(r"\d+(?:\.\d+)?")
+MASK_RULES = {"dash": True, "slash": True, "plus": True, "json_number": True, "trailing_zero": True,
+              "comma": True, "exponent": True, "keys": True, "glued": True}      # T-099: comma decimals (98,5), scientific notation (9.85e1), numbers used as dict keys, numbers glued to letters (mg98.5)
+_NUMBER = re.compile(r"\d+(?:[.,]\d+)*(?:[eE][+-]?\d+)?")
 _STAMP = re.compile(r"\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?")      # a date or time stamp: its parts are not values
 _HEXISH = re.compile(r"^[0-9a-fA-F]{16,}$")                                                                      # a hash
 _ID_TAIL = re.compile(r"[A-Za-z_]*\d")                                                                           # letters then a digit right after a number: part of a code, not a number
 HIDDEN_TEXT = "[hidden]"
 
 
+def _dec(tok):
+    """The token as a Decimal, or None if it is not one (an absurd exponent, say)."""
+    try:
+        d = Decimal(tok)
+    except InvalidOperation:
+        return None
+    return d if d.is_finite() else None
+
+
+def _readings(raw, at):
+    """(start, end, token) for every way a reader can read one matched number text: "98,5" is 98.5 (decimal comma) and also 98 and 5; "1,234" is 1234 too; "12,24,36" is three numbers;
+    "9.85e1" is 98.5. `at` = where the match starts in the text. MASK_RULES["comma"] / ["exponent"] switch the extra readings off (only a test does that)."""
+    exp = ""
+    mant = raw
+    m = re.search(r"[eE][+-]?\d+$", raw)
+    if m:
+        if not MASK_RULES["exponent"]:
+            mant = raw[:m.start()]
+        else:
+            mant, exp = raw[:m.start()], m.group(0)
+    if "," not in mant:
+        return [(at, at + len(raw if exp or MASK_RULES["exponent"] else mant), mant + exp)]
+    out, pos, parts = [], at, mant.split(",")
+    for n, p in enumerate(parts):
+        out.append((pos, pos + len(p), p + (exp if n == len(parts) - 1 else "")))
+        pos += len(p) + 1
+    if MASK_RULES["comma"]:
+        whole = at + len(mant) + len(exp)
+        if len(parts) == 2 and "." not in mant:
+            out.append((at, whole, mant.replace(",", ".") + exp))                       # decimal comma: 98,5
+        if "." not in mant and all(len(p) == 3 for p in parts[1:]):
+            out.append((at, whole, mant.replace(",", "") + exp))                         # thousands comma: 1,234
+    return out
+
+
 def number_tokens(text):
-    """(start, end, token, distinctive) for every number in `text` that a reader would take as a number: not glued to a word before it ("P8", "ab36"), not inside a date, time or hash,
-    not followed by letters and a digit ("3f9"). A number after "-", "/", "+" or "±" counts (ranges, minus signs, 98.5/99.1, 98.5+-0.4), if its MASK_RULES switch is on; after a letter and "-"
-    ("run-1") a short whole number is an identifier, not a number. A token is distinctive when it has decimals or 4+ digits: it is hidden wherever it stands."""
+    """(start, end, token, distinctive) for every number in `text` that a reader would take as a number: not inside a date, time or hash, not followed by letters and a digit ("3f9").
+    Forms: 98.5, 98,5 (decimal comma), 9.85e1, 1,234. A number after "-", "/", "+" or "±" counts (ranges, minus signs, 98.5/99.1, 98.5+-0.4), if its MASK_RULES switch is on; after a letter and "-"
+    ("run-1") a short whole number is an identifier, not a number. A number glued to letters before it ("P8", "M23" are codes) counts only if it is distinctive ("mg98.5", "x9.85e1").
+    A token is distinctive when it has decimals, an exponent or 4+ digits: it is hidden wherever it stands."""
     flat = _STAMP.sub(lambda m: " " * len(m.group(0)), text)
     if _HEXISH.match(flat.strip()):
         return
     for m in _NUMBER.finditer(flat):
         i, j = m.span()
-        tok = m.group(0)
+        raw = m.group(0)
         prev = flat[i - 1] if i else " "
-        if prev.isalnum() or prev in "_." or _ID_TAIL.match(flat, j):
+        readings = _readings(raw, i)
+        dist_any = any("." in t or "e" in t.lower() or len(t) >= 4 for _a, _b, t in readings)
+        glued = prev.isalpha() or prev == "_"
+        if prev == "." or prev.isdigit():
             continue
-        dist = "." in tok or len(tok) >= 4
+        if glued and not (MASK_RULES["glued"] and dist_any):
+            continue
+        if not dist_any and _ID_TAIL.match(flat, j):
+            continue
         if prev == "-":
-            if not MASK_RULES["dash"] or (i >= 2 and flat[i - 2].isalpha() and not dist):
+            if not MASK_RULES["dash"] or (i >= 2 and flat[i - 2].isalpha() and not dist_any):
                 continue
         elif prev == "/" and not MASK_RULES["slash"]:
             continue
         elif prev in "+±" and not MASK_RULES["plus"]:
             continue
-        yield i, j, tok, dist
+        for a, b, tok in readings:
+            yield a, b, tok, ("." in tok or "e" in tok.lower() or len(tok) >= 4)
 
 
 def loose_numbers(text):
-    """Every number written anywhere in `text`, even glued to letters ("M23", "D36"), as Decimals. Used to ask: could a reader copy this value from a label, an id or a place? Stricter than number_tokens
-    on purpose (a guess a reader might make counts), except that a date or time stamp is not a value."""
-    return {Decimal(tok) for tok in _NUMBER.findall(_STAMP.sub(" ", str(text or "")))}
+    """Every number written anywhere in `text`, even glued to letters ("M23", "D36"), as Decimals (also 98,5 and 9.85e1). Used to ask: could a reader copy this value from a label, an id or a place?
+    Stricter than number_tokens on purpose (a guess a reader might make counts), except that a date or time stamp is not a value."""
+    out = set()
+    for m in _NUMBER.finditer(_STAMP.sub(" ", str(text or ""))):
+        for _a, _b, tok in _readings(m.group(0), 0):
+            d = _dec(tok)
+            if d is not None:
+                out.add(d)
+    return out
 
 
 class _Hidden:
@@ -169,21 +228,35 @@ class _Hidden:
 
     def __init__(self, ids, values, keep_shown):
         self.ids, self.keep_shown = ids, keep_shown
-        self.decimals = {Decimal(tok) for v in values for _i, _j, tok, _d in number_tokens(str(v))}
+        self.decimals = {d for v in values for _i, _j, tok, _d in number_tokens(str(v)) for d in [_dec(tok)] if d is not None}
         self.texts = {tok for v in values for _i, _j, tok, _d in number_tokens(str(v))}
 
+    def _is_hidden(self, tok):
+        if not MASK_RULES["trailing_zero"]:
+            return tok in self.texts
+        d = _dec(tok)
+        return d is not None and d in self.decimals
+
     def hits(self, text):
-        return [(i, j, d) for i, j, tok, d in number_tokens(text) if ((Decimal(tok) in self.decimals) if MASK_RULES["trailing_zero"] else (tok in self.texts))]
+        return [(i, j, d) for i, j, tok, d in number_tokens(text) if self._is_hidden(tok)]
 
     def hit_number(self, node):
-        return (Decimal(str(node)) in self.decimals) if MASK_RULES["trailing_zero"] else (str(node) in self.texts)
+        return self._is_hidden(str(node))
 
 
 def _scrub(node, hid, tied, key):
     if isinstance(node, dict):
         tied = tied or any(isinstance(x, str) and x in hid.ids for x in node.values())          # this object names a queue item: every value field in it (and below it) is derived from it
         keep = hid.keep_shown and node.get("blind") is False and "item_id" in node               # the review page's own item: the value it shows is the page's, not a leak
-        return {k: (x if keep and k == "value" else _scrub(x, hid, tied, k)) for k, x in node.items()}
+        out = {}
+        for k, x in node.items():
+            name = k
+            if MASK_RULES["keys"] and isinstance(k, str) and k not in hid.ids and hid.hits(k) and _scrub(k, hid, tied, None) is None:      # a number used as a key ({"98.5": ...}) is renamed
+                name = HIDDEN_TEXT
+                while name in out or name in node:
+                    name += "_"
+            out[name] = x if keep and k == "value" else _scrub(x, hid, tied, k)
+        return out
     if isinstance(node, list):
         return None if key in DERIVED_KEYS and tied else [_scrub(x, hid, tied, key) for x in node]
     if isinstance(node, bool) or node is None:
@@ -223,7 +296,11 @@ def mask_text(path, text, ids, values, secret=None):
     if path.startswith(SHOWS_VALUES) or not use:
         return text
     hid, out, last = _Hidden(ids, use, False), [], 0
-    for i, j, _d in hid.hits(text):
+    for i, j, _d in sorted(set(hid.hits(text))):              # readings of one number can overlap ("98,5": 98,5 and 98 and 5): the later one starts inside the earlier
+        if i < last:
+            if j > last:
+                last = j
+            continue
         out += [text[last:i], HIDDEN_TEXT]
         last = j
     return "".join(out) + text[last:]
@@ -284,40 +361,143 @@ def _digit_count(text):
     return sum(ch.isdigit() for ch in text)
 
 
-def _draw_like_siblings(v, sibs, low, high, unit, digits, rng):
-    """T-098: a wrong value drawn from the real distribution of its siblings, so it repeats, spreads and sits near the median as often as a real value does.
-    With the share of siblings that repeat another sibling's value (the repeat rate) it is an existing sibling value (picked at random from the list, so common values are picked more often);
-    otherwise a new value next to a random sibling (1..j units away, j = the typical gap between neighbouring values). Never the true value, same sign and digit count. None if nothing fits."""
+def _last_digit(x, unit):
+    return int(abs(x / unit).to_integral_value()) % 10
+
+
+def _draw_like_siblings(v, sibs, bounds, unit, digits, rng):
+    """T-099: a wrong value with the structure a real member of the group has, so no property of the group tells it from a real value.
+    The structure of a value x among the siblings S (the other facts of the group) = (x is at or below the lowest of S, x is at or above the highest, x is a value another fact already has).
+    A true value that is alone at an end (a new lowest or highest) gets a planted value at the same end. Every other true value gets the structure of a member of the group, drawn as often as the
+    group's members have it: inside the group (new or repeated) or tied at an end. (A true value that ties at an end cannot be matched: a planted value cannot be that very value, and a new value
+    past that end would show itself.) If no value fits the drawn structure, another is drawn. A new value is placed
+    like a real one: its rank among the siblings is uniform (every gap, and both ends, equally likely), its place inside a gap is uniform, and its last digit is one the siblings use.
+    Never the true value, same sign and digit count, inside `bounds` (a spec limit) when given. None if nothing fits at all."""
     quant = []
     for d in sibs:
         try:
             quant.append(d.quantize(unit, rounding=ROUND_HALF_UP))
         except InvalidOperation:
             continue
-
-    def fits(c):
-        return low <= c <= high and c != v and c.is_signed() == v.is_signed() and _digit_count(format(c, "f")) == digits
-
     if not quant:
         return None
-    repeated = sum(n for n in Counter(quant).values() if n > 1)
-    pool = [d for d in quant if fits(d)]
-    if pool and rng.randrange(len(quant)) < repeated:
-        return format(rng.choice(pool), "f")
-    ordered = sorted(set(quant))
-    gaps = sorted(b - a for a, b in zip(ordered, ordered[1:]))
-    j = max(1, min(MAX_STEPS, int(gaps[len(gaps) // 2] / unit))) if gaps else 1
-    for _ in range(40):
-        c = rng.choice(quant) + rng.choice((1, -1)) * rng.randint(1, j) * unit
-        if c not in quant and fits(c):
-            return format(c, "f")
-    return format(rng.choice(pool), "f") if pool else None             # no new value fits (every step of the range is taken): an existing one, as the data itself would have
+    quant.sort()
+    seen = set(quant)
+    lo_b, hi_b = bounds
+    endings = {_last_digit(x, unit) for x in quant}
+    steps = max(1, min(MAX_STEPS, int((quant[-1] - quant[0]) / unit / max(1, len(seen) - 1)))) if len(seen) > 1 else 1      # a typical gap, in units: how far past an end a new value may lie
+    def structure(x):
+        return (x <= quant[0], x >= quant[-1], x in seen)
+
+    group = quant + [v]                                                      # the whole group, true value included: how often does each structure occur among its members?
+    classes = Counter()
+    for n, m in enumerate(group):
+        rest = group[:n] + group[n + 1:]
+        classes[(m <= min(rest), m >= max(rest), m in rest)] += 1
+
+    lattice = 0                                                              # real series often sit on a grid (every value a multiple of 0.03, say): a value off the grid stands out
+    for x in quant:
+        lattice = math.gcd(lattice, int((x - quant[0]) / unit))
+    lattice = max(lattice, 1)
+
+    inner, outer = [], []                                                    # how far each NEW member lies from its nearest other member: inside the group, and past an end
+    odd = 0                                                                  # how many members end in a digit no other member ends in
+    for n, m in enumerate(group):
+        rest = group[:n] + group[n + 1:]
+        if m not in rest:
+            (outer if (m < min(rest) or m > max(rest)) else inner).append(min(abs(m - r) for r in rest))
+        if _last_digit(m, unit) not in {_last_digit(r, unit) for r in rest}:
+            odd += 1
+    unseen = set(range(10)) - endings
+    spread = inner + outer
+
+    def middle(x, others):                                                   # how far into its gap a value x lies (0 = next to a neighbour, 1/2 = exactly in the middle), others = the values around it
+        below = [s for s in others if s < x]
+        above = [s for s in others if s > x]
+        return min(x - max(below), min(above) - x) / (min(above) - max(below)) if below and above else None
+
+    placed = []                                                              # the same for every real member of the group that sits inside it
+    for n, m in enumerate(group):
+        rest = group[:n] + group[n + 1:]
+        got = middle(m, rest) if m not in rest else None
+        if got is not None:
+            placed.append(got)
+    cuts = sorted({sorted(placed)[len(placed) * k // 6] for k in range(1, 6)}) if len(placed) >= 8 else []
+    theirs = Counter(bisect.bisect_right(cuts, d) for d in placed)
+    reach = sorted(inner)                                                    # and how far (in value) a real inside member lies from its nearest other member
+    stops = sorted({reach[len(reach) * k // 6] for k in range(1, 6)}) if len(reach) >= 8 else []
+    theirs_far = Counter(bisect.bisect_right(stops, d) for d in reach)
+
+    def fits(c, want_odd):
+        return (c != v and c.is_signed() == v.is_signed() and _digit_count(format(c, "f")) == digits and (lo_b is None or c >= lo_b) and (hi_b is None or c <= hi_b)
+                and (_last_digit(c, unit) in unseen) == want_odd and int((c - quant[0]) / unit) % lattice == 0)
+
+    def propose(repeat, low, high):
+        if repeat:                                                           # a real repeat is more likely for a value many facts already share: a value that n facts have is picked n + 1 times in n + 1... so weight n + 1
+            return rng.choice(quant + sorted(seen))
+        if low is True and high is True:
+            return None
+        rank = 0 if low is True else len(quant) if high is True else rng.randint(1, len(quant) - 1) if len(quant) > 1 else None
+        if rank is None:
+            return None
+        if rank == 0:
+            return quant[0] - (rng.choice(pull) if pull else rng.randint(1, steps) * unit)
+        if rank == len(quant):
+            return quant[-1] + (rng.choice(pull) if pull else rng.randint(1, steps) * unit)
+        room = int((quant[rank] - quant[rank - 1]) / unit) - 1
+        return quant[rank - 1] + rng.randint(1, room) * unit if room >= 1 else None
+
+    # Which structure the planted value gets (the card: a true value at an end gets a planted value at the same end; one inside the group stays inside).
+    own = structure(v)
+    pull = outer                                                             # how far past an end a new value goes: as far as a real value alone at the end does
+    remaining = {}
+    if own[0] or own[1]:
+        if own[2]:                                                           # tied at an end: a planted tie would be the true value itself, so a new value just past the same end (a small step, like a gap inside)
+            remaining[(own[0], own[1], False)] = Fraction(1)
+            pull = inner or outer
+        else:                                                                # alone at an end: the same end, new or tied, as often as the group's members at that end are
+            remaining = {c: Fraction(k) for c, k in classes.items() if c[:2] == own[:2]}
+    else:                                                                    # inside: inside; it repeats a value as often as the group's members repeat one (the tied ones can only be repeats, so the inside ones repeat more)
+        inside = classes[(False, False, True)] + classes[(False, False, False)]
+        repeats = min(inside, sum(k for c, k in classes.items() if c[2]))
+        remaining = {c: w for c, w in (((False, False, True), Fraction(repeats)), ((False, False, False), Fraction(inside - repeats))) if w > 0}
+    size = len(group)
+    while remaining:                                                         # draw a structure as often as the group's members have it; if no value fits it, draw another
+        pick = Fraction(rng.randrange(1 << 30), 1 << 30) * sum(remaining.values())
+        for want, w in remaining.items():
+            if pick < w:
+                break
+            pick -= w
+        want_odd = bool(unseen) and not want[2] and rng.randrange(max(len(spread), 1)) < odd   # a new value ends in a digit nobody else ends in as often as a real member does
+        found = []
+        for _ in range(300):
+            c = propose(want[2], want[0], want[1])
+            if c is not None and fits(c, want_odd if not want[2] else False) and structure(c) == want:
+                if want[2] or want[0] or want[1] or not cuts:
+                    return format(c, "f")
+                found.append(c)
+        if found:                                                            # a new value inside the group: keep it with the odds that give the real spread of distances to the nearest sibling
+            near = [middle(c, seen) for c in found]
+            far = [min(abs(c - s) for s in seen) for c in found]
+            mine = Counter(bisect.bisect_right(cuts, d) for d in near)
+            mine_far = Counter(bisect.bisect_right(stops, d) for d in far)
+            weights = [Fraction(theirs[bisect.bisect_right(cuts, d)], len(placed)) / Fraction(mine[bisect.bisect_right(cuts, d)], len(found))
+                       * (Fraction(theirs_far[bisect.bisect_right(stops, e)], len(reach)) / Fraction(mine_far[bisect.bisect_right(stops, e)], len(found)) if stops else 1)
+                       for d, e in zip(near, far)]
+            pick = Fraction(rng.randrange(1 << 30), 1 << 30) * sum(weights)
+            for c, w in zip(found, weights):
+                if pick < w:
+                    return format(c, "f")
+                pick -= w
+            return format(found[-1], "f")
+        del remaining[want]
+    return None
 
 
 def perturb(value_text, rng, limit_text="", siblings=()):
     """A deliberately wrong version of a number that looks exactly like a real one, or None when there is no such value.
     Same decimals, same digit count, same sign (the unit is not touched: the page shows the item's own unit). The value moves by 1..MAX_STEPS units of its last decimal and stays
-    plausible. First choice: inside the range of its siblings (the other facts of the same attribute and unit), and inside the spec range when it has one.
+    plausible. First choice (T-099): a value with the structure a real member of its group has (see _draw_like_siblings), inside the spec range when it has one.
     If the siblings leave no room (none, or all equal), within BAND_PERCENT of the true value instead (a two-sided spec range replaces that band; a one-sided limit also keeps the value on its side).
     Never equal to the true value. No digit swap and no x10: those look odd, and a test of the eye for oddness is not a test of reading the source. Decimal only, never a float."""
     try:
@@ -339,23 +519,19 @@ def perturb(value_text, rng, limit_text="", siblings=()):
         if d.is_finite():                                               # a sibling only gives the range; the planted value keeps the decimals of the true one
             sibs.append(d)
     width = abs(v) * BAND_PERCENT / 100
-    tries = []
-    if len(sibs) >= MIN_SIBLINGS and any(d != v for d in sibs):
-        tries.append((min(sibs + [v]), max(sibs + [v]), True))
-    tries.append((v - width, v + width, False))
     unit = Decimal(1).scaleb(v.as_tuple().exponent)                     # one unit of the last decimal
     digits = _digit_count(str(value_text).strip())
-    for low, high, from_siblings in tries:
+    if len(sibs) >= MIN_SIBLINGS and any(d != v for d in sibs):
+        drawn = _draw_like_siblings(v, sibs, (limit[0], limit[1]) if limit is not None else (None, None), unit, digits, rng)
+        if drawn is not None:
+            return drawn
+    for low, high in ((v - width, v + width),):
         if limit is not None:
-            if limit[0] is not None and limit[1] is not None and not from_siblings:
+            if limit[0] is not None and limit[1] is not None:
                 low, high = limit                                       # the spec range replaces the 10% band
             else:
                 low = max(low, limit[0]) if limit[0] is not None else low
                 high = min(high, limit[1]) if limit[1] is not None else high
-        if from_siblings:
-            drawn = _draw_like_siblings(v, sibs, low, high, unit, digits, rng)
-            if drawn is not None:
-                return drawn
         options = []
         for k in range(1, MAX_STEPS + 1):
             for sign in (1, -1):
@@ -377,11 +553,12 @@ class ReviewStore:
         self.rng = rng or random.SystemRandom()
         self._lock = threading.Lock()
         self._sessions = {}
+        self._assigned = {}                                              # T-099: assignment id -> the plan of its queue (items, shown values, challenges), held while the assignment is open
 
-    def start(self, run_id, user_id, items, seed=None):
-        """New session over `items` (build_queue output). At most ONE session stays open per user and run: an older open one is closed without a score.
-        The challenge items and their wrong values are fixed per user and run: `seed` (made on the server from a secret) seeds the choice, so a new session shows the same traps
-        and nothing can be learned by comparing sessions. Without a seed (tests) the store's own random generator is used. Items get opaque refs, new for every session."""
+    def _plan(self, items, seed):
+        """The session rules applied to `items` (build_queue output): which items are planted and with what, which stay blind. Returns (items, shown, challenges). The same call with the same
+        seed gives the same answer: the traps are fixed per user and fact set (T-099), made on the server from a secret, so a new session or a new run of the same facts shows the same traps.
+        Without a seed (tests) the store's own random generator is used."""
         rng = self.rng if seed is None else random.Random(int.from_bytes(hashlib.sha256(seed if isinstance(seed, (bytes, bytearray)) else str(seed).encode("utf-8")).digest(), "big"))
         items = [dict(i) for i in items]                                 # this session's own copy: a blind flag may be switched off below
         fields = set()                                                   # every number a reader finds in a label, unit, place, id: a value found there can be copied without the source
@@ -409,6 +586,12 @@ class ReviewStore:
             for i in items:
                 if i["blind"] and loose_numbers(truth(i)) & seen:
                     i["blind"], shown[i["item_id"]], changed = False, i["value"], True
+        return items, shown, secret
+
+    def start(self, run_id, user_id, items, seed=None, assignment=None):
+        """New session over `items` (build_queue output). At most ONE session stays open per user and run: an older open one is closed without a score. `assignment` = the id of the
+        REVIEW_ASSIGNED row this session belongs to (the app requires one). `seed` fixes the traps (see _plan). Items get opaque refs, new for every session."""
+        items, shown, secret = self._plan(items, seed)
         for i in items:
             i["ref"] = "i-" + secrets.token_hex(6)                       # opaque, different in every session: the page never sees a fact id
         sid = secrets.token_urlsafe(16)
@@ -419,8 +602,29 @@ class ReviewStore:
             while len(self._sessions) >= MAX_SESSIONS:
                 self._sessions.pop(next(iter(self._sessions)))
             self._sessions[sid] = {"run_id": run_id, "user_id": user_id, "items": items, "shown": shown, "challenges": secret, "decided": {}, "blind_ok": set(),
-                                   "tries": {}, "finished": False}
+                                   "tries": {}, "finished": False, "assignment": assignment}
         return sid
+
+    def hold_assignment(self, assignment, run_id, user_id, items, seed=None):
+        """T-099: from the moment a review is assigned, its queue values are hidden on every route. The store keeps the plan (the same one the session will use) so the middleware knows
+        which numbers to hide before any session exists."""
+        planned, shown, secret = self._plan(items, seed)
+        with self._lock:
+            self._assigned[assignment] = {"run_id": run_id, "user_id": user_id, "items": planned, "shown": shown, "challenges": secret, "source": items}
+
+    def held(self, assignment):
+        return assignment in self._assigned
+
+    def held_source(self, assignment):
+        """The queue items the assignment was planned from (a session of that assignment starts from the same ones), or None."""
+        found = self._assigned.get(assignment)
+        return found["source"] if found else None
+
+    def release_assignments(self, still_open):
+        """Forget every held assignment that is not in `still_open` (it finished)."""
+        with self._lock:
+            for a in [a for a in self._assigned if a not in still_open]:
+                del self._assigned[a]
 
     def get(self, sid, run_id):
         s = self._sessions.get(sid)
@@ -482,19 +686,23 @@ class ReviewStore:
     def score(s):
         """The honest score of a finished session. caught = challenge items rejected (of all challenges). A wrong rejection = a normal item (its value is the true one) that was rejected,
         except a blind item rejected after wrong entries only (a locked item can only be rejected); a blind item rejected with no entry tried at all does count as wrong.
-        PASS only when every challenge is caught AND there is no wrong rejection, so rejecting everything is never a pass."""
+        T-099: a wrong blind entry is a MISS, even if the item is then rejected (a locked item rejected after wrong entries is not a wrong rejection, but it is a miss).
+        PASS only when every challenge is caught AND there is no wrong rejection AND no miss, so rejecting everything is never a pass.
+        The full score goes to the ledger and the admin report only; the API tells the reviewer PASS or FAIL and nothing else (app.py)."""
         challenges = s["challenges"]
         caught = sum(1 for k in challenges if s["decided"].get(k) == "reject")
         normal = [i for i in s["items"] if i["item_id"] not in challenges]
-        wrong = 0
+        wrong = misses = 0
         for i in normal:
             k = i["item_id"]
             if s["decided"].get(k) == "reject" and (not i["blind"] or k in s["blind_ok"] or s["tries"].get(k, 0) == 0):
                 wrong += 1
+            if i["blind"] and s["tries"].get(k, 0) - (1 if k in s["blind_ok"] else 0) > 0:
+                misses += 1
         acc = sum(1 for a in s["decided"].values() if a == "accept")
         return {"caught": str(caught), "total": str(len(challenges)), "challenges": f"{caught}/{len(challenges)}",
-                "wrong": str(wrong), "normal": str(len(normal)), "wrong_rejections": f"{wrong}/{len(normal)}",
-                "result": "PASS" if caught == len(challenges) and wrong == 0 else "FAIL",
+                "wrong": str(wrong), "normal": str(len(normal)), "wrong_rejections": f"{wrong}/{len(normal)}", "misses": str(misses),
+                "result": "PASS" if caught == len(challenges) and wrong == 0 and misses == 0 else "FAIL",
                 "accepted": str(acc), "rejected": str(len(s["decided"]) - acc)}
 
     def finish(self, sid, run_id):
@@ -525,11 +733,11 @@ class ReviewStore:
         """(ids, values, secret) of every open session on any run, the input of mask_response. ids = item ids, fact ids and refs. values = every value text of the items (the chip's, the true one
         and the one shown). secret = only what the reviewer must not see on the review page: the true value of each blind item and of each planted item."""
         with self._lock:
-            sessions = [s for s in self._sessions.values() if not s["finished"]]
+            sessions = [s for s in self._sessions.values() if not s["finished"]] + list(self._assigned.values())          # T-099: an assigned review hides its values before any session exists
             ids, values, secret = set(), set(), set()
             for s in sessions:
                 for i in s["items"]:
-                    ids |= {k for k in (i["item_id"], i["fact_id"], i["ref"]) if k}
+                    ids |= {k for k in (i["item_id"], i["fact_id"], i.get("ref")) if k}
                     for v in (i["value"], i.get("truth"), s["shown"].get(i["item_id"])):
                         if v not in (None, "") and str(v).strip():
                             values.add(str(v).strip())
@@ -545,3 +753,106 @@ class ReviewStore:
     def challenge_items(self, sid):
         """For tests only: the item ids that are challenges."""
         return list(self._sessions[sid]["challenges"])
+
+
+# ---------- assignments (T-099) ----------
+# A review is ASSIGNED by an admin (python -m ectd_engine.api.review assign --run R --user U): one REVIEW_ASSIGNED ledger row. From that row until the REVIEW_CHALLENGE_RESULT row that names
+# the same `assignment`, the central mask hides the run's queue values on every route, with or without a session. One finished attempt per assignment; a retry needs a new assignment.
+SCORE_KEYS = ("caught", "total", "wrong", "normal", "misses")          # the counts: in the ledger row and the admin report, never in an API answer
+PUBLIC_RESULT_KEYS = ("run_id", "session_id", "assignment", "result")  # what /runs shows of a REVIEW_CHALLENGE_RESULT row
+_ID = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
+
+
+def _body(row):
+    try:
+        body = core.parse_payload_strict(row[4])
+    except Exception:
+        return None
+    return body if isinstance(body, dict) else None
+
+
+def open_assignments(rows):
+    """[{assignment, run_id, user_id}] of the REVIEW_ASSIGNED rows that no REVIEW_CHALLENGE_RESULT row has closed yet, oldest first. `rows` = ledger rows."""
+    opened, closed = {}, set()
+    for r in rows:
+        if r[3] not in (ledger_run.REVIEW_ASSIGNED, ledger_run.REVIEW_CHALLENGE_RESULT):
+            continue
+        body = _body(r)
+        if not body or not body.get("assignment"):
+            continue
+        if r[3] == ledger_run.REVIEW_ASSIGNED:
+            opened[body["assignment"]] = {"assignment": body["assignment"], "run_id": body.get("run_id"), "user_id": body.get("user_id")}
+        else:
+            closed.add(body["assignment"])
+    return [a for k, a in opened.items() if k not in closed]
+
+
+def fact_set_hash(items):
+    """A fingerprint of the facts a review covers (fact id and true value of every queue item), NOT of the run id. The traps are seeded on user + this, so a new run of the same facts
+    shows the same traps (T-099: a re-roll by making a new run teaches nothing)."""
+    keyed = sorted((str(i.get("fact_id") or i["item_id"]), str(i.get("truth") or i.get("value") or "")) for i in items)
+    return hashlib.sha256(json.dumps(keyed, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def public_payload(event_type, payload):
+    """A ledger row's payload as /runs may show it: the counts of a finished review (caught, total, wrong, normal, misses) are left out, always (also after the review): with them a
+    reviewer could find the traps by trying again. They stay in the ledger and the admin report."""
+    if event_type == ledger_run.REVIEW_CHALLENGE_RESULT and isinstance(payload, dict):
+        return {k: v for k, v in payload.items() if k in PUBLIC_RESULT_KEYS}
+    return payload
+
+
+def assign(conn, key, run_id, user_id, table=core.DEFAULT_TABLE, actor="admin"):
+    """Log one REVIEW_ASSIGNED row for (run, user) and return the new assignment id. The run must have ledger rows."""
+    if not _ID.match(run_id or "") or not _ID.match(user_id or ""):
+        raise ReviewError(400, "BAD_ID", "run id and user id may only have letters, digits . _ -")
+    if not any(r[3] == "RENDER" and (_body(r) or {}).get("run_id") == run_id for r in core.fetch_rows(conn, table)):
+        raise ReviewError(404, "NO_SUCH_RUN", f"run {run_id} has no RENDER row in the ledger: there is no document to review")
+    aid = "A-" + secrets.token_hex(6)
+    core.append(conn, key, actor, ledger_run.REVIEW_ASSIGNED, {"run_id": run_id, "user_id": user_id, "assignment": aid}, table)
+    return aid
+
+
+def report(rows, run_id=None, user_id=None):
+    """The finished reviews with their counts (admin only): one dict per REVIEW_CHALLENGE_RESULT row, oldest first."""
+    out = []
+    for r in rows:
+        body = _body(r) if r[3] == ledger_run.REVIEW_CHALLENGE_RESULT else None
+        if body and (run_id is None or body.get("run_id") == run_id) and (user_id is None or r[2] == user_id):
+            out.append({"seq": r[0], "at": r[1], "user": r[2], "run": body.get("run_id"), "assignment": body.get("assignment"), "result": body.get("result"),
+                        **{k: body.get(k) for k in SCORE_KEYS}})
+    return out
+
+
+def main(argv=None, conn=None, key=None, table=core.DEFAULT_TABLE, out=print):
+    """The admin command line: `assign --run R --user U` (logs REVIEW_ASSIGNED) and `report [--run R] [--user U]` (the counts of finished reviews). A test passes its own connection, key and table."""
+    ap = argparse.ArgumentParser(prog="python -m ectd_engine.api.review", description="review assignments (admin)")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    a = sub.add_parser("assign", help="assign one review of a run to a user")
+    a.add_argument("--run", required=True)
+    a.add_argument("--user", required=True)
+    r = sub.add_parser("report", help="counts of the finished reviews")
+    r.add_argument("--run")
+    r.add_argument("--user")
+    args = ap.parse_args(argv)
+    own = conn is None
+    if own:
+        from ectd_engine.db import postgres
+        conn = postgres.connect()
+    try:
+        if args.cmd == "assign":
+            out(f"assigned: {assign(conn, key or core.load_key(), args.run, args.user, table)}")
+        else:
+            for row in report(core.fetch_rows(conn, table), args.run, args.user):
+                out("  ".join(f"{k}={v}" for k, v in row.items()))
+        return 0
+    except (ReviewError, core.LedgerError) as e:
+        out(f"refused: {getattr(e, 'message', e)}")
+        return 1
+    finally:
+        if own:
+            conn.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

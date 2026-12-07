@@ -75,7 +75,7 @@ class FixedTraps(ReviewBase):
         sid = last["session_id"]
         for key, i in self.keyed(last):
             self.assertEqual(self.post("reject" if key in flagged or i["blind"] else "accept", session_id=sid, item_id=i["item_id"]).status_code, 200)
-        return self.post("finish", session_id=sid).json()
+        return self.counts(self.post("finish", session_id=sid))
 
     def test_the_diff_bot_and_the_majority_vote_bot_both_fail_over_five_sessions(self):
         diff, major, last = self.bots_over_five_sessions()

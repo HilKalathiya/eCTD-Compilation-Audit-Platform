@@ -7,7 +7,7 @@ import type { ReviewItem } from "./types";
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
 
-function fakeApi(session: unknown, blindMatch = true, finish: unknown = { caught: "3", total: "3", challenges: "3/3", wrong: "0", normal: "2", wrong_rejections: "0/2", result: "PASS", accepted: "2", rejected: "3" }) {
+function fakeApi(session: unknown, blindMatch = true, finish: unknown = { result: "PASS" }) {
   const fetchMock = vi.fn(async (url: string, _init?: RequestInit) => {
     if (url.endsWith("/session")) return session === 401 ? json({ detail: "user id or password is wrong" }, 401) : json(session);
     if (url.endsWith("/blind")) return json({ match: blindMatch, tries_left: "2" });
@@ -79,27 +79,35 @@ describe("review queue page", () => {
     expect((screen.getAllByTestId("queue-item")[0].querySelectorAll("button")[1] as HTMLButtonElement).disabled).toBe(true);
   });
 
-  it("an empty queue says nothing needs a human; finishing shows the counts and the API's PASS", async () => {
+  it("an empty queue says nothing needs a human; finishing shows only the API's PASS (no counts)", async () => {
     fakeApi({ ...fixture, items: [], count: "0" });
     render(<ReviewQueue runId="run-test" title="2.3" onBack={() => undefined} />);
     signIn();
     expect(await screen.findByText(/Nothing needs a human/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Finish review" }));
-    const status = await screen.findByText(/Challenges caught 3\/3/);
-    expect(status.textContent).toContain("Wrong rejections 0/2");
+    const status = await screen.findByText(/Review finished/);
     expect(status.textContent).toContain("PASS");
+    expect(status.textContent).not.toMatch(/caught|rejections|\d\/\d/i);
   });
 
-  it("shows FAIL as the API sent it (the page does not work out a result)", async () => {
-    fakeApi({ ...fixture, items: [], count: "0" }, true, { caught: "3", total: "3", challenges: "3/3", wrong: "2", normal: "2", wrong_rejections: "2/2", result: "FAIL", accepted: "0", rejected: "5" });
+  it("shows FAIL as the API sent it (the page does not work out a result) and still no counts", async () => {
+    fakeApi({ ...fixture, items: [], count: "0" }, true, { result: "FAIL" });
     render(<ReviewQueue runId="run-test" title="2.3" onBack={() => undefined} />);
     signIn();
     await screen.findByText(/Nothing needs a human/);
     fireEvent.click(screen.getByRole("button", { name: "Finish review" }));
-    const status = await screen.findByText(/Wrong rejections 2\/2/);
-    expect(status.textContent).toContain("Challenges caught 3/3");
+    const status = await screen.findByText(/Review finished/);
     expect(status.textContent).toContain("FAIL");
     expect(status.textContent).not.toContain("PASS");
+    expect(status.textContent).not.toMatch(/caught|rejections|\d\/\d/i);
+  });
+
+  it("a sign-in without an assignment shows the API's message and no queue", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => json({ detail: { code: "NO_ASSIGNMENT", message: "no review is assigned to you for this run: ask an admin to assign one" } }, 409)));
+    render(<ReviewQueue runId="run-test" title="2.3" onBack={() => undefined} />);
+    signIn();
+    expect(await screen.findByRole("alert")).toHaveTextContent("ask an admin to assign one");
+    expect(screen.queryAllByTestId("queue-item")).toHaveLength(0);
   });
 
   it("asks for a password (hidden), keeps Start off until it is typed, and sends it only to the API", async () => {

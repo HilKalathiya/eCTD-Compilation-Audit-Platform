@@ -161,11 +161,5 @@ export interface ReviewSession {
 }
 
 export interface ReviewSummary {
-  caught: string;
-  total: string;
-  challenges: string; // "n/k": planted wrong values caught
-  wrong_rejections: string; // "n/m": good items that were rejected
-  result: "PASS" | "FAIL"; // decided by the API: all challenges caught AND no wrong rejection
-  accepted: string;
-  rejected: string;
+  result: "PASS" | "FAIL"; // decided by the API; it is all the page gets (T-099: no counts, so a score cannot be used to find the planted values)
 }

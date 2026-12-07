@@ -15,6 +15,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
+from psycopg.errors import UndefinedTable
 from pydantic import BaseModel, Field, ValidationError
 
 from ectd_engine.api import dossier, evidence, review, section_doc, users
@@ -44,7 +45,7 @@ class Settings:
     current_facts: Optional[Callable[[], Any]] = None  # T-090: the fact store as it is NOW (for the STALE chip state); tests set it, default = CSV + specification store
     spec_csv: Optional[Path] = None                    # T-092: the specification CSV the evidence panel may show (default data/specs/lek_spec.csv)
     evidence_pdfs: Optional[dict] = None               # T-092: {pdf id: (path, expected sha256)}; default = the guideline PDFs listed in SOURCES.md
-    review_seed: Optional[Callable] = None             # T-098: (user_id, run_id) -> seed for that user's planted values; default = an HMAC of both under the ledger key (fixed per user and run, secret)
+    review_seed: Optional[Callable] = None             # T-099: (user_id, fact-set hash) -> seed for that user's planted values; default = an HMAC of both under the ledger key (fixed per user and fact set, not per run; secret)
     review_store: Optional[Any] = None               # T-095: the review sessions (server memory; holds the secret challenge tokens); default = a new review.ReviewStore()
 
     def clock(self):
@@ -210,15 +211,24 @@ def create_app(settings=None):
 
     @app.middleware("http")
     async def mask_open_sessions(request: Request, call_next):
-        """T-097: the ONE place that hides values. While a review session is open every JSON answer (any route, also one added later) goes through review.mask_response;
-        only the allow-list in review.SHOWS_VALUES is left alone. A local-demo protection, not access control."""
+        """T-097: the ONE place that hides values. While a review is assigned or a session is open every answer (any route, also one added later) goes through review.mask_response;
+        only the allow-list in review.SHOWS_VALUES is left alone. T-099: the hiding starts at the assignment (a REVIEW_ASSIGNED ledger row), with or without a session, and an answer that is
+        not JSON, text/plain or text/csv is refused (a PDF or an image could hold the numbers). A local-demo protection, not access control."""
+        shows = request.url.path.startswith(review.SHOWS_VALUES)
+        failed = None if shows else await run_in_threadpool(sync_assignments)
+        if failed:
+            return JSONResponse({"detail": failed}, status_code=503)
         response = await call_next(request)
         ids, values, secret = store.hiding()
         kind = response.headers.get("content-type", "").split(";")[0].strip().lower()
-        if not values or request.url.path.startswith(review.SHOWS_VALUES) or not (kind == "application/json" or kind in ("text/plain", "text/csv")):
+        if not values or shows:
             return response
         body = b"".join([chunk async for chunk in response.body_iterator])
         headers = {k: v for k, v in response.headers.items() if k.lower() not in ("content-length", "content-type")}
+        if body and not (kind == "application/json" or kind in ("text/plain", "text/csv")):
+            return JSONResponse({"detail": "while a review is assigned, only JSON, text/plain and text/csv answers are given (the source routes excepted)"}, status_code=406)
+        if not body:
+            return Response(content=b"", status_code=response.status_code, headers=headers)
         if kind != "application/json":                                         # a text body: every hidden number inside becomes "[hidden]"
             text = review.mask_text(request.url.path, body.decode("utf-8", errors="replace"), ids, values, secret)
             return Response(content=text, status_code=response.status_code, headers=headers, media_type=kind)
@@ -275,7 +285,7 @@ def create_app(settings=None):
         conn = cfg.connect()
         try:
             evs = need_run(conn, run_id)
-            return {"run_id": run_id, "events": [{"seq": str(e[0]), "ts": e[1], "actor": e[2], "event_type": e[3], "payload": clean(e[4])} for e in evs],
+            return {"run_id": run_id, "events": [{"seq": str(e[0]), "ts": e[1], "actor": e[2], "event_type": e[3], "payload": review.public_payload(e[3], clean(e[4]))} for e in evs],
                     "verify": verify_result(conn, key(), run_id, cfg)}
         finally:
             conn.close()
@@ -503,7 +513,12 @@ def create_app(settings=None):
         if locked_until:
             log.info("%s refused: user %s is locked", what, uid)
             raise HTTPException(423, f"user is locked until {locked_until.isoformat(timespec='seconds')} after too many wrong passwords")
-        name = users.check_password(conn, user_id, password, cfg.users_table)
+        try:
+            name = users.check_password(conn, user_id, password, cfg.users_table)
+        except UndefinedTable:                                                  # T-099: no reviewer table yet: a clean 503 with the way out, never a 500
+            log.warning("%s refused: the users table %s does not exist", what, cfg.users_table)
+            raise HTTPException(503, f"the reviewer table '{cfg.users_table}' does not exist yet: create it by adding the first user "
+                                     "(python -m ectd_engine.api adduser --user-id <id> --name <printed name>)")
         if name is None:
             stamp = now.isoformat(timespec="microseconds")
             core.append(conn, k, "api", ledger_run.SIGN_FAILED, {"user_id": uid, "reason": "BAD_USER_OR_PASSWORD", "attempt": fails + 1}, cfg.table, ts=stamp)
@@ -513,6 +528,43 @@ def create_app(settings=None):
                 raise HTTPException(423, "too many wrong passwords: user is locked for 15 minutes")
             raise HTTPException(401, "user id or password is wrong")
         return name
+
+    def queue_for(run_id):
+        """The review queue of a run as it is now."""
+        _evs, _rdir, doc, snapshot, _cur = run_doc(run_id)
+        return review.build_queue(doc["blocks"], snapshot, review_check(snapshot))
+
+    def seed_for(user_id, items):
+        """T-099: the seed of a user's planted values = the user and the fact set (not the run id): a new run of the same facts shows the same traps."""
+        fact_set = review.fact_set_hash(items)
+        if cfg.review_seed:
+            return cfg.review_seed(user_id, fact_set)
+        return hmac.new(bytes(key()), f"review-seed|{user_id}|{fact_set}".encode("utf-8"), hashlib.sha256).digest()
+
+    def sync_assignments():
+        """Read the open assignments from the ledger and make the store hold the queue of each (so its values are hidden before any session). Returns None, or the reason if an open
+        assignment's queue cannot be built: then nothing is served (fail closed), because the values could not be hidden."""
+        try:
+            conn = cfg.connect()
+            try:
+                rows = core.fetch_rows(conn, cfg.table)
+            finally:
+                conn.close()
+        except Exception:
+            log.warning("review assignments could not be read from the ledger")
+            return None
+        opened = review.open_assignments(rows)
+        store.release_assignments({a["assignment"] for a in opened})
+        for a in opened:
+            if store.held(a["assignment"]):
+                continue
+            try:
+                items = queue_for(a["run_id"])
+                store.hold_assignment(a["assignment"], a["run_id"], a["user_id"], items, seed_for(a["user_id"], items))
+            except Exception:
+                log.warning("a review is assigned but its queue could not be built")
+                return "a review is assigned but its queue cannot be built, so its values cannot be hidden: nothing is served until it can"
+        return None
 
     def review_log(run_id, user_id, event_type, sid, payload):
         """One REVIEW_* ledger row. Every one carries `session_id` = the session's public reference (a hash), never the id that works as a key."""
@@ -532,13 +584,16 @@ def create_app(settings=None):
         conn = cfg.connect()
         try:
             check_login(conn, key(), req.user_id, req.password, "review start", run_id)      # T-096: an unregistered user or a wrong password = 401, lock-out as for /sign
+            mine = [a for a in review.open_assignments(core.fetch_rows(conn, cfg.table)) if a["run_id"] == run_id and a["user_id"] == req.user_id]
         finally:
             conn.close()
-        _evs, _rdir, doc, snapshot, _cur = run_doc(run_id)
-        items = review.build_queue(doc["blocks"], snapshot, review_check(snapshot))
-        seed = cfg.review_seed(req.user_id, run_id) if cfg.review_seed else hmac.new(bytes(key()), f"review-seed|{req.user_id}|{run_id}".encode("utf-8"), hashlib.sha256).digest()
-        sid = store.start(run_id, req.user_id, items, seed=seed)          # T-098: the same user on the same run is shown the same planted values in every session; only one session stays open
-        review_log(run_id, req.user_id, ledger_run.REVIEW_SESSION_START, sid, {"count": len(items)})
+        if not mine:                                                          # T-099: a review needs an assignment; a finished one is used up and a retry needs a new one
+            raise HTTPException(409, detail={"code": "NO_ASSIGNMENT", "message": "no review of this run is assigned to you (or it is already finished): ask an admin to assign one "
+                                                                                "(python -m ectd_engine.api.review assign --run <run> --user <you>)"})
+        aid = mine[-1]["assignment"]
+        items = store.held_source(aid) or queue_for(run_id)                  # the queue the assignment was planned from
+        sid = store.start(run_id, req.user_id, items, seed=seed_for(req.user_id, items), assignment=aid)          # T-099: the traps are fixed per user and fact set; only one session stays open
+        review_log(run_id, req.user_id, ledger_run.REVIEW_SESSION_START, sid, {"count": len(items), "assignment": aid})
         log.info("review session started: run %s, %s items", run_id, len(items))
         return {"run_id": run_id, "session_id": sid, "session_ref": review.public_ref(sid), "items": store.public_items(sid, run_id), "count": str(len(items)), "note": NOT_LOCAL_NOTE}
 
@@ -597,14 +652,15 @@ def create_app(settings=None):
         except review.ReviewError as e:
             raise review_fail(e)
         review_log(run_id, sess["user_id"], ledger_run.REVIEW_CHALLENGE_RESULT, req.session_id,
-                   {"caught": int(out["caught"]), "total": int(out["total"]), "wrong": int(out["wrong"]), "normal": int(out["normal"]), "result": out["result"]})
-        return out
+                   {"assignment": sess.get("assignment"), "caught": int(out["caught"]), "total": int(out["total"]), "wrong": int(out["wrong"]), "normal": int(out["normal"]),
+                    "misses": int(out["misses"]), "result": out["result"]})
+        return {"result": out["result"]}                  # T-099: PASS or FAIL and nothing else; the counts are in the ledger row and the admin report (a reviewer who sees "2 of 3 caught" can find the traps by trying again)
 
     @app.get("/review/{run_id}/summary")
     def get_review_summary(run_id: str, session_id: str):
         review_run(run_id)
         try:
-            return store.summary(session_id, run_id)
+            return {"result": store.summary(session_id, run_id)["result"]}
         except review.ReviewError as e:
             raise review_fail(e)
 

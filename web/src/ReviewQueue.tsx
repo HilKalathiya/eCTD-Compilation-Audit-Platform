@@ -141,7 +141,7 @@ export function ReviewQueue(props: Props) {
       )}
       {summary && (
         <p role="status">
-          Challenges caught {summary.challenges} · Wrong rejections {summary.wrong_rejections} · <strong>{summary.result}</strong>
+          Review finished: <strong>{summary.result}</strong>. A new review needs a new assignment.
         </p>
       )}
     </section>
