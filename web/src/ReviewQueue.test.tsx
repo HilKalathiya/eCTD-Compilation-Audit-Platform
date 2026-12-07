@@ -37,7 +37,17 @@ describe("review queue page", () => {
   it("lists the items by the API's risk, highest first (the fixture lists them in the wrong order on purpose)", async () => {
     fakeApi(fixture);
     await startSession();
-    expect(screen.getAllByTestId("queue-item").map((li) => li.getAttribute("data-item-id"))).toEqual(["F-blind", "F-mid", "F-low"]);
+    expect(screen.getAllByTestId("queue-item").map((li) => li.getAttribute("data-item-id"))).toEqual(["i-bb22", "i-cc33", "i-aa11"]);
+  });
+
+  it("works with opaque item refs only: the items carry no fact id, and every request names an item by its ref", async () => {
+    const fetchMock = fakeApi(fixture);
+    await startSession();
+    expect(JSON.stringify(fixture.items)).not.toContain("fact_id");
+    fireEvent.click(screen.getAllByRole("button", { name: "Reject" })[0]);
+    await waitFor(() => expect(fetchMock.mock.calls.some((c) => String(c[0]).endsWith("/reject"))).toBe(true));
+    const call = fetchMock.mock.calls.find((c) => String(c[0]).endsWith("/reject"))!;
+    expect(JSON.parse((call[1] as RequestInit).body as string)).toEqual({ session_id: "sess-1", item_id: "i-bb22" });
   });
 
   it("sorts by the number inside the text, so 165 is above 60 and ties keep a stable order", () => {

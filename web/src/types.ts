@@ -140,8 +140,7 @@ export interface DossierResponse {
 
 // ---- the review queue (POST /review/{run}/session). Risk, order, blind entry and the wrong "challenge" values are all decided by the API; the page only shows and sorts by `risk`. ----
 export interface ReviewItem {
-  item_id: string;
-  fact_id: string | null;
+  item_id: string; // an opaque reference, new in every session (T-098): never a fact id
   kind: "fact" | "number";
   label: string;
   unit: string;

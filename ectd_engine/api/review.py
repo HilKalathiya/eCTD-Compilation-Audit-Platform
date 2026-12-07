@@ -4,7 +4,8 @@ import random
 import re
 import secrets
 import threading
-from decimal import Decimal, InvalidOperation
+from collections import Counter
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
 from ectd_engine.api import evidence
 from ectd_engine.api.section_doc import VERIFIED, HUMAN_REVIEW
@@ -26,7 +27,8 @@ RISK_TABLE = {
 BLIND_THRESHOLD = 80          # risk >= this: the reviewer types the value from the source and never sees the system's value
 NEAR_LIMIT_PERCENT = 5        # two-sided limit: distance to a bound <= 5% of the spec width; one-sided: <= 5% of the bound
 BAND_PERCENT = 10             # a planted wrong value with no spec range stays within this percent of the true value
-MAX_STEPS = 50                # a planted wrong value is the true value moved by 1..MAX_STEPS units of its last decimal
+MIN_SIBLINGS = 3              # fewer same-attribute values than this are not a distribution: the planted value then stays within BAND_PERCENT of the true one
+MAX_STEPS = 50              # a planted wrong value is the true value moved by 1..MAX_STEPS units of its last decimal
 CHALLENGES_PER_SESSION = 3    # hidden wrong values per review session
 BLIND_MAX_TRIES = 3           # wrong typed values per item and session before it is locked
 MAX_SESSIONS = 500            # sessions kept in memory; the oldest goes first
@@ -120,45 +122,111 @@ def chip_keys(doc_blocks):
 # ---------- the one masking layer (T-097) ----------
 # While a review session is open, EVERY JSON answer goes through mask_response (the app calls it in one middleware, never per route). Only the routes in SHOWS_VALUES
 # may show a source value: /evidence and /sources are where a reviewer reads the source, /review is the review page itself (it shows exactly what the page needs).
-SHOWS_VALUES = ("/evidence/", "/evidence-file/", "/sources/", "/review/")
+SHOWS_VALUES = ("/evidence/", "/evidence-file/", "/sources/")          # T-098: /review/ is masked too (only the shown value of a non-blind item is left, see mask_response)
 DERIVED_KEYS = frozenset({"value", "value_text", "month", "numbers", "text", "number", "v23", "v32_graph", "v32_saved", "typed"})      # fields that hold or repeat a value
-_TOKEN_BEFORE, _TOKEN_AFTER = r"(?<![\w.|:/\-])", r"(?![\w|:/\-]|\.\d)"      # a value standing alone: not inside a longer number, a date, a time or a fact id
+# Which forms of a number the mask recognises. Each rule can be switched off ONLY by a test (to show the independent route walk notices): a number after "-" (a range, a minus sign),
+# after "/", after "+" or "±", a JSON number (not a string), and the same number written with other trailing zeros (98.5 = 98.50).
+MASK_RULES = {"dash": True, "slash": True, "plus": True, "json_number": True, "trailing_zero": True}
+_NUMBER = re.compile(r"\d+(?:\.\d+)?")
+_STAMP = re.compile(r"\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?")      # a date or time stamp: its parts are not values
+_HEXISH = re.compile(r"^[0-9a-fA-F]{16,}$")                                                                      # a hash
+_ID_TAIL = re.compile(r"[A-Za-z_]*\d")                                                                           # letters then a digit right after a number: part of a code, not a number
+HIDDEN_TEXT = "[hidden]"
 
 
-def _distinctive(text):
-    """A value that is safe to hide wherever it stands alone: a decimal or 4+ characters. A short whole number ("36") is hidden only next to its fact id, under a value field, or inside a text."""
-    return "." in text or len(text) >= 4
+def number_tokens(text):
+    """(start, end, token, distinctive) for every number in `text` that a reader would take as a number: not glued to a word before it ("P8", "ab36"), not inside a date, time or hash,
+    not followed by letters and a digit ("3f9"). A number after "-", "/", "+" or "±" counts (ranges, minus signs, 98.5/99.1, 98.5+-0.4), if its MASK_RULES switch is on; after a letter and "-"
+    ("run-1") a short whole number is an identifier, not a number. A token is distinctive when it has decimals or 4+ digits: it is hidden wherever it stands."""
+    flat = _STAMP.sub(lambda m: " " * len(m.group(0)), text)
+    if _HEXISH.match(flat.strip()):
+        return
+    for m in _NUMBER.finditer(flat):
+        i, j = m.span()
+        tok = m.group(0)
+        prev = flat[i - 1] if i else " "
+        if prev.isalnum() or prev in "_." or _ID_TAIL.match(flat, j):
+            continue
+        dist = "." in tok or len(tok) >= 4
+        if prev == "-":
+            if not MASK_RULES["dash"] or (i >= 2 and flat[i - 2].isalpha() and not dist):
+                continue
+        elif prev == "/" and not MASK_RULES["slash"]:
+            continue
+        elif prev in "+±" and not MASK_RULES["plus"]:
+            continue
+        yield i, j, tok, dist
 
 
-def _scrub(node, ids, rx, values, tied, key):
+def loose_numbers(text):
+    """Every number written anywhere in `text`, even glued to letters ("M23", "D36"), as Decimals. Used to ask: could a reader copy this value from a label, an id or a place? Stricter than number_tokens
+    on purpose (a guess a reader might make counts), except that a date or time stamp is not a value."""
+    return {Decimal(tok) for tok in _NUMBER.findall(_STAMP.sub(" ", str(text or "")))}
+
+
+class _Hidden:
+    """The numbers to hide as Decimals (equal numerically: 98.5 = 98.50) and as texts (used only when the trailing-zero rule is off), plus the ids that name a queue item."""
+
+    def __init__(self, ids, values, keep_shown):
+        self.ids, self.keep_shown = ids, keep_shown
+        self.decimals = {Decimal(tok) for v in values for _i, _j, tok, _d in number_tokens(str(v))}
+        self.texts = {tok for v in values for _i, _j, tok, _d in number_tokens(str(v))}
+
+    def hits(self, text):
+        return [(i, j, d) for i, j, tok, d in number_tokens(text) if ((Decimal(tok) in self.decimals) if MASK_RULES["trailing_zero"] else (tok in self.texts))]
+
+    def hit_number(self, node):
+        return (Decimal(str(node)) in self.decimals) if MASK_RULES["trailing_zero"] else (str(node) in self.texts)
+
+
+def _scrub(node, hid, tied, key):
     if isinstance(node, dict):
-        tied = tied or any(isinstance(x, str) and x in ids for x in node.values())          # this object names a queue item: every value field in it (and below it) is derived from it
-        return {k: _scrub(x, ids, rx, values, tied, k) for k, x in node.items()}
+        tied = tied or any(isinstance(x, str) and x in hid.ids for x in node.values())          # this object names a queue item: every value field in it (and below it) is derived from it
+        keep = hid.keep_shown and node.get("blind") is False and "item_id" in node               # the review page's own item: the value it shows is the page's, not a leak
+        return {k: (x if keep and k == "value" else _scrub(x, hid, tied, k)) for k, x in node.items()}
     if isinstance(node, list):
-        return None if key in DERIVED_KEYS and tied else [_scrub(x, ids, rx, values, tied, key) for x in node]
+        return None if key in DERIVED_KEYS and tied else [_scrub(x, hid, tied, key) for x in node]
     if isinstance(node, bool) or node is None:
         return node
     if isinstance(node, str):
-        whole = node.strip()
-        if node in ids:
+        if node in hid.ids:
             return node
-        if key in DERIVED_KEYS and (tied or whole in values or rx.search(node)):
+        hits = hid.hits(node)
+        if key in DERIVED_KEYS and (tied or hits):
             return None
-        if rx.search(node):
-            return node if whole in values and not _distinctive(whole) else None
-        return node
-    return None if key in DERIVED_KEYS and tied else node
+        if not hits:
+            return node
+        if tied:                                                                                 # a number next to a queue item's id, in any field, is the item's own
+            return None
+        bare = node.strip()
+        return node if len(hits) == 1 and not hits[0][2] and (hits[0][1] - hits[0][0]) == len(bare) else None      # a bare short whole number ("36" as a count or a sequence) is left outside value fields
+    if key in DERIVED_KEYS and tied:
+        return None
+    return None if MASK_RULES["json_number"] and hid.hit_number(node) else node          # a JSON number
 
 
-def mask_response(path, data, ids, values):
-    """The JSON answer of one call with every value of an open session's queue removed (null). `ids` = item and fact ids, `values` = the shown and the true value texts.
-    A leaf becomes null when it sits in a value field of an object that names a queue item, or equals a value, or is a text that contains one (as a standalone number).
-    No route is named here except the allow-list: a route added later is masked without a change."""
-    if path.startswith(SHOWS_VALUES) or not values:
+def mask_response(path, data, ids, values, secret=None):
+    """The JSON answer of one call with every number of an open session's queue removed (null). `ids` = item and fact ids, `values` = every value of the open sessions' items (shown, chip and
+    true), `secret` = only the ones a reviewer must not see (the true value of a blind or a planted item). Matching is by number, not by text: 98.5, 98.50, "95.0-98.5", "98.5/99.1", 98.5 as a JSON number.
+    A leaf becomes null when it sits in a value field of an object that names a queue item, or is a number or a text that holds a hidden number (a bare short whole number outside a value field is kept).
+    /review/ answers use `secret`, and the value shown for a non-blind item stays. No route is named here except the allow-list: a route added later is masked without a change."""
+    review_page = path.startswith("/review/")
+    use = secret if review_page and secret is not None else values
+    if path.startswith(SHOWS_VALUES) or not use:
         return data
-    ordered = sorted(values, key=len, reverse=True)
-    rx = re.compile(_TOKEN_BEFORE + "(?:" + "|".join(re.escape(v) for v in ordered) + ")" + _TOKEN_AFTER)
-    return _scrub(data, ids, rx, values, False, None)
+    return _scrub(data, _Hidden(ids, use, review_page), False, None)
+
+
+def mask_text(path, text, ids, values, secret=None):
+    """The same for a text/plain body: every hidden number is replaced by HIDDEN_TEXT."""
+    use = secret if path.startswith("/review/") and secret is not None else values
+    if path.startswith(SHOWS_VALUES) or not use:
+        return text
+    hid, out, last = _Hidden(ids, use, False), [], 0
+    for i, j, _d in hid.hits(text):
+        out += [text[last:i], HIDDEN_TEXT]
+        last = j
+    return "".join(out) + text[last:]
 
 
 def build_queue(doc_blocks, snapshot, check_of):
@@ -185,10 +253,14 @@ def build_queue(doc_blocks, snapshot, check_of):
             it["reasons"].update(limit_reasons(it["row"], g[0], fid))
         if is_extrapolated(it["row"]):
             it["reasons"].add("EXTRAPOLATED")
-    by_attribute = {}                                                     # the sibling distribution: values of the same attribute and unit, whatever the condition or month
+    def family_of(row):
+        """Which values are comparable: the same attribute and unit, and the same kind of fact (a result is not a limit: 'NLT 80' is not a dissolution result)."""
+        return (str(row.get("attribute") or ""), str(row.get("unit") or ""), str(row.get("family") or ""), str(row.get("limit_kind") or ""))
+
+    by_attribute = {}                                                     # the sibling distribution: values of the same family, whatever the condition or month
     for fid, row in snapshot.items():
         if isinstance(row, dict) and row.get("attribute") and limit_applies(fid, row) and row.get("value_text") not in (None, ""):
-            by_attribute.setdefault((str(row["attribute"]), str(row.get("unit") or "")), []).append((fid, str(row["value_text"])))
+            by_attribute.setdefault(family_of(row), []).append((fid, str(row["value_text"])))
     items = []
     for it in found.values():
         if not it["reasons"]:
@@ -196,7 +268,7 @@ def build_queue(doc_blocks, snapshot, check_of):
         reasons = sorted(it["reasons"], key=lambda r: (-RISK_TABLE[r], r))
         risk = sum(RISK_TABLE[r] for r in reasons)
         row, fid = it["row"] or {}, it["fact_id"]
-        sibs = [t for f, t in by_attribute.get((str(row.get("attribute") or ""), str(row.get("unit") or "")), []) if f != fid] if fid and row.get("attribute") else []
+        sibs = [t for f, t in by_attribute.get(family_of(row), []) if f != fid] if fid and row.get("attribute") else []
         truth = X._graph_fact(snapshot, fid) if fid else None
         items.append({"siblings": sibs, "truth": truth[0] if truth else None, "item_id": it["item_id"],  # siblings and truth: for the planted value and the masking only; never sent to the page
                       "fact_id": it["fact_id"], "kind": it["kind"], "label": it["label"], "unit": it["unit"], "value": it["value"],
@@ -210,6 +282,36 @@ def build_queue(doc_blocks, snapshot, check_of):
 
 def _digit_count(text):
     return sum(ch.isdigit() for ch in text)
+
+
+def _draw_like_siblings(v, sibs, low, high, unit, digits, rng):
+    """T-098: a wrong value drawn from the real distribution of its siblings, so it repeats, spreads and sits near the median as often as a real value does.
+    With the share of siblings that repeat another sibling's value (the repeat rate) it is an existing sibling value (picked at random from the list, so common values are picked more often);
+    otherwise a new value next to a random sibling (1..j units away, j = the typical gap between neighbouring values). Never the true value, same sign and digit count. None if nothing fits."""
+    quant = []
+    for d in sibs:
+        try:
+            quant.append(d.quantize(unit, rounding=ROUND_HALF_UP))
+        except InvalidOperation:
+            continue
+
+    def fits(c):
+        return low <= c <= high and c != v and c.is_signed() == v.is_signed() and _digit_count(format(c, "f")) == digits
+
+    if not quant:
+        return None
+    repeated = sum(n for n in Counter(quant).values() if n > 1)
+    pool = [d for d in quant if fits(d)]
+    if pool and rng.randrange(len(quant)) < repeated:
+        return format(rng.choice(pool), "f")
+    ordered = sorted(set(quant))
+    gaps = sorted(b - a for a, b in zip(ordered, ordered[1:]))
+    j = max(1, min(MAX_STEPS, int(gaps[len(gaps) // 2] / unit))) if gaps else 1
+    for _ in range(40):
+        c = rng.choice(quant) + rng.choice((1, -1)) * rng.randint(1, j) * unit
+        if c not in quant and fits(c):
+            return format(c, "f")
+    return format(rng.choice(pool), "f") if pool else None             # no new value fits (every step of the range is taken): an existing one, as the data itself would have
 
 
 def perturb(value_text, rng, limit_text="", siblings=()):
@@ -238,7 +340,7 @@ def perturb(value_text, rng, limit_text="", siblings=()):
             sibs.append(d)
     width = abs(v) * BAND_PERCENT / 100
     tries = []
-    if any(d != v for d in sibs):
+    if len(sibs) >= MIN_SIBLINGS and any(d != v for d in sibs):
         tries.append((min(sibs + [v]), max(sibs + [v]), True))
     tries.append((v - width, v + width, False))
     unit = Decimal(1).scaleb(v.as_tuple().exponent)                     # one unit of the last decimal
@@ -250,6 +352,10 @@ def perturb(value_text, rng, limit_text="", siblings=()):
             else:
                 low = max(low, limit[0]) if limit[0] is not None else low
                 high = min(high, limit[1]) if limit[1] is not None else high
+        if from_siblings:
+            drawn = _draw_like_siblings(v, sibs, low, high, unit, digits, rng)
+            if drawn is not None:
+                return drawn
         options = []
         for k in range(1, MAX_STEPS + 1):
             for sign in (1, -1):
@@ -272,22 +378,44 @@ class ReviewStore:
         self._lock = threading.Lock()
         self._sessions = {}
 
-    def start(self, run_id, user_id, items):
-        """New session over `items` (build_queue output). Picks the challenge items now and keeps them secret."""
-        rng = self.rng
-        eligible = [i for i in items if i["fact_id"] and not i["blind"] and i["value"] and any(ch.isdigit() for ch in i["value"])]
+    def start(self, run_id, user_id, items, seed=None):
+        """New session over `items` (build_queue output). At most ONE session stays open per user and run: an older open one is closed without a score.
+        The challenge items and their wrong values are fixed per user and run: `seed` (made on the server from a secret) seeds the choice, so a new session shows the same traps
+        and nothing can be learned by comparing sessions. Without a seed (tests) the store's own random generator is used. Items get opaque refs, new for every session."""
+        rng = self.rng if seed is None else random.Random(int.from_bytes(hashlib.sha256(seed if isinstance(seed, (bytes, bytearray)) else str(seed).encode("utf-8")).digest(), "big"))
+        items = [dict(i) for i in items]                                 # this session's own copy: a blind flag may be switched off below
+        fields = set()                                                   # every number a reader finds in a label, unit, place, id: a value found there can be copied without the source
+        for i in items:
+            for text in (i["label"], i["unit"], i["item_id"], i["fact_id"] or "", *i["location"].values()):
+                fields |= loose_numbers(text)
+        truth = lambda i: str(i.get("truth") or i["value"] or "")
+        eligible = [i for i in items if i["fact_id"] and not i["blind"] and i["value"] and any(ch.isdigit() for ch in i["value"]) and not loose_numbers(truth(i)) & fields]
         shown, secret = {}, {}
         for i in items:
             shown[i["item_id"]] = None if i["blind"] else i["value"]
-        for p in rng.sample(eligible, len(eligible)):                    # random order; the first CHALLENGES_PER_SESSION that have a plausible wrong value are used
+        for p in rng.sample(eligible, len(eligible)):                    # the first CHALLENGES_PER_SESSION that have a plausible wrong value are used
             if len(secret) >= CHALLENGES_PER_SESSION:
                 break
             wrong = perturb(p["value"], rng, p.get("limit_text", ""), p.get("siblings", ()))
             if wrong is not None:
                 shown[p["item_id"]] = wrong
                 secret[p["item_id"]] = secrets.token_hex(8)
+        changed = True
+        while changed:                                                   # no item stays blind if its value can be read from anything shown (T-098); the value it then shows is the chip's own
+            changed = False
+            seen = set(fields)
+            for v in shown.values():
+                seen |= loose_numbers(v or "")
+            for i in items:
+                if i["blind"] and loose_numbers(truth(i)) & seen:
+                    i["blind"], shown[i["item_id"]], changed = False, i["value"], True
+        for i in items:
+            i["ref"] = "i-" + secrets.token_hex(6)                       # opaque, different in every session: the page never sees a fact id
         sid = secrets.token_urlsafe(16)
         with self._lock:
+            for old in self._sessions.values():
+                if old["run_id"] == run_id and old["user_id"] == user_id and not old["finished"]:
+                    old["finished"] = True
             while len(self._sessions) >= MAX_SESSIONS:
                 self._sessions.pop(next(iter(self._sessions)))
             self._sessions[sid] = {"run_id": run_id, "user_id": user_id, "items": items, "shown": shown, "challenges": secret, "decided": {}, "blind_ok": set(),
@@ -303,23 +431,25 @@ class ReviewStore:
     def public_items(self, sid, run_id):
         """The items as the page may see them. A challenge item has exactly the same shape as any other; only its value differs."""
         s = self.get(sid, run_id)
-        return [{"item_id": i["item_id"], "fact_id": i["fact_id"], "kind": i["kind"], "label": i["label"], "unit": i["unit"], "value": s["shown"][i["item_id"]],
+        return [{"item_id": i["ref"], "kind": i["kind"], "label": i["label"], "unit": i["unit"], "value": s["shown"][i["item_id"]],
                  "reasons": list(i["reasons"]), "risk": str(i["risk"]), "blind": i["blind"], "location": i["location"], "decision": s["decided"].get(i["item_id"])}
-                for i in s["items"]]
+                for i in s["items"]]                                     # "item_id" here is the opaque ref of this session; no fact id leaves the server
 
-    def _item(self, s, item_id):
+    def _item(self, s, ref):
+        """The item behind an opaque ref of this session (an internal id is not accepted)."""
         for i in s["items"]:
-            if i["item_id"] == item_id:
+            if i["ref"] == ref:
                 return i
         raise ReviewError(404, "NO_SUCH_ITEM", "no such item in this session")
 
-    def blind(self, sid, run_id, item_id, typed, expected):
+    def blind(self, sid, run_id, ref, typed, expected):
         """Compare the typed text (as a string) with the fact's value. Returns (match, tries left). Never says the right value."""
         with self._lock:
             s = self.get(sid, run_id)
             if s["finished"]:
                 raise ReviewError(409, "SESSION_FINISHED", "this review session is finished")
-            item = self._item(s, item_id)
+            item = self._item(s, ref)
+            item_id = item["item_id"]
             if not item["blind"]:
                 raise ReviewError(409, "NOT_BLIND", "this item is not a blind-entry item")
             used = s["tries"].get(item_id, 0)
@@ -333,13 +463,14 @@ class ReviewStore:
                 s["blind_ok"].add(item_id)
             return match, BLIND_MAX_TRIES - used - 1
 
-    def decide(self, sid, run_id, item_id, action):
+    def decide(self, sid, run_id, ref, action):
         """accept or reject one item. A blind item can only be accepted after a matching blind entry. The answer is the same for a challenge item and any other."""
         with self._lock:
             s = self.get(sid, run_id)
             if s["finished"]:
                 raise ReviewError(409, "SESSION_FINISHED", "this review session is finished")
-            item = self._item(s, item_id)
+            item = self._item(s, ref)
+            item_id = item["item_id"]
             if item_id in s["decided"]:
                 raise ReviewError(409, "ALREADY_DECIDED", "this item already has a decision")
             if action == "accept" and item["blind"] and item_id not in s["blind_ok"]:
@@ -391,12 +522,21 @@ class ReviewStore:
                     for i in s["items"] for k in (i["item_id"], i["fact_id"]) if k}
 
     def hiding(self):
-        """(ids, values) of every open session on any run: the item and fact ids, and the value texts (the one the page shows and the true one). Input of mask_response."""
+        """(ids, values, secret) of every open session on any run, the input of mask_response. ids = item ids, fact ids and refs. values = every value text of the items (the chip's, the true one
+        and the one shown). secret = only what the reviewer must not see on the review page: the true value of each blind item and of each planted item."""
         with self._lock:
-            open_items = [i for s in self._sessions.values() if not s["finished"] for i in s["items"]]
-        ids = {k for i in open_items for k in (i["item_id"], i["fact_id"]) if k}
-        values = {str(v).strip() for i in open_items for v in (i["value"], i.get("truth")) if v not in (None, "") and str(v).strip()}
-        return ids, values
+            sessions = [s for s in self._sessions.values() if not s["finished"]]
+            ids, values, secret = set(), set(), set()
+            for s in sessions:
+                for i in s["items"]:
+                    ids |= {k for k in (i["item_id"], i["fact_id"], i["ref"]) if k}
+                    for v in (i["value"], i.get("truth"), s["shown"].get(i["item_id"])):
+                        if v not in (None, "") and str(v).strip():
+                            values.add(str(v).strip())
+                    t = str(i.get("truth") or i["value"] or "").strip()
+                    if t and (i["blind"] or i["item_id"] in s["challenges"]):
+                        secret.add(t)
+        return ids, values, secret
 
     def challenge_ids(self, sid):
         """For tests only (they hold the store): the secret challenge tokens of a session. The app never calls this."""

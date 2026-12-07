@@ -1,6 +1,7 @@
 """The FastAPI app: read endpoints over the ledger and the saved run files, and POST /sign (Part 11 style e-signature) with GET /approval."""
 import csv
 import hashlib
+import hmac
 import json
 import logging
 import re
@@ -43,7 +44,8 @@ class Settings:
     current_facts: Optional[Callable[[], Any]] = None  # T-090: the fact store as it is NOW (for the STALE chip state); tests set it, default = CSV + specification store
     spec_csv: Optional[Path] = None                    # T-092: the specification CSV the evidence panel may show (default data/specs/lek_spec.csv)
     evidence_pdfs: Optional[dict] = None               # T-092: {pdf id: (path, expected sha256)}; default = the guideline PDFs listed in SOURCES.md
-    review_store: Optional[Any] = None                 # T-095: the review sessions (server memory; holds the secret challenge tokens); default = a new review.ReviewStore()
+    review_seed: Optional[Callable] = None             # T-098: (user_id, run_id) -> seed for that user's planted values; default = an HMAC of both under the ledger key (fixed per user and run, secret)
+    review_store: Optional[Any] = None               # T-095: the review sessions (server memory; holds the secret challenge tokens); default = a new review.ReviewStore()
 
     def clock(self):
         return self.now() if self.now else datetime.now(timezone.utc)
@@ -211,16 +213,20 @@ def create_app(settings=None):
         """T-097: the ONE place that hides values. While a review session is open every JSON answer (any route, also one added later) goes through review.mask_response;
         only the allow-list in review.SHOWS_VALUES is left alone. A local-demo protection, not access control."""
         response = await call_next(request)
-        ids, values = store.hiding()
-        if not values or request.url.path.startswith(review.SHOWS_VALUES) or "application/json" not in response.headers.get("content-type", ""):
+        ids, values, secret = store.hiding()
+        kind = response.headers.get("content-type", "").split(";")[0].strip().lower()
+        if not values or request.url.path.startswith(review.SHOWS_VALUES) or not (kind == "application/json" or kind in ("text/plain", "text/csv")):
             return response
         body = b"".join([chunk async for chunk in response.body_iterator])
+        headers = {k: v for k, v in response.headers.items() if k.lower() not in ("content-length", "content-type")}
+        if kind != "application/json":                                         # a text body: every hidden number inside becomes "[hidden]"
+            text = review.mask_text(request.url.path, body.decode("utf-8", errors="replace"), ids, values, secret)
+            return Response(content=text, status_code=response.status_code, headers=headers, media_type=kind)
         try:
             data = json.loads(body)
         except ValueError:
-            return Response(content=body, status_code=response.status_code, media_type=response.media_type)
-        headers = {k: v for k, v in response.headers.items() if k.lower() not in ("content-length", "content-type")}
-        return JSONResponse(review.mask_response(request.url.path, data, ids, values), status_code=response.status_code, headers=headers)
+            return Response(content=body, status_code=response.status_code, headers=headers, media_type=kind)
+        return JSONResponse(review.mask_response(request.url.path, data, ids, values, secret), status_code=response.status_code, headers=headers)
 
     app.add_middleware(CORSMiddleware, allow_origins=list(DEV_ORIGINS), allow_methods=["GET", "POST"], allow_headers=["Content-Type"])    # the Vite dev page only; POST is used by the editor's draft-text call (T-090)
 
@@ -530,7 +536,8 @@ def create_app(settings=None):
             conn.close()
         _evs, _rdir, doc, snapshot, _cur = run_doc(run_id)
         items = review.build_queue(doc["blocks"], snapshot, review_check(snapshot))
-        sid = store.start(run_id, req.user_id, items)
+        seed = cfg.review_seed(req.user_id, run_id) if cfg.review_seed else hmac.new(bytes(key()), f"review-seed|{req.user_id}|{run_id}".encode("utf-8"), hashlib.sha256).digest()
+        sid = store.start(run_id, req.user_id, items, seed=seed)          # T-098: the same user on the same run is shown the same planted values in every session; only one session stays open
         review_log(run_id, req.user_id, ledger_run.REVIEW_SESSION_START, sid, {"count": len(items)})
         log.info("review session started: run %s, %s items", run_id, len(items))
         return {"run_id": run_id, "session_id": sid, "session_ref": review.public_ref(sid), "items": store.public_items(sid, run_id), "count": str(len(items)), "note": NOT_LOCAL_NOTE}

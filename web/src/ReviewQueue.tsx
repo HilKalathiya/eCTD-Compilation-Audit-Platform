@@ -92,7 +92,7 @@ export function ReviewQueue(props: Props) {
         <ol className="queue">
           {sorted.map((item) => (
             <li key={item.item_id} data-testid="queue-item" data-item-id={item.item_id} className={`queue-item ${item.decision ?? ""}`}>
-              <strong>{item.label || item.fact_id || "number without a fact id"}</strong> <span className="risk">risk {item.risk}</span>{" "}
+              <strong>{item.label || (item.kind === "number" ? "number without a fact id" : "item")}</strong> <span className="risk">risk {item.risk}</span>{" "}
               {item.reasons.map((r) => (
                 <code key={r} className="reason">
                   {r}
@@ -104,7 +104,7 @@ export function ReviewQueue(props: Props) {
               {item.blind ? (
                 <div className="blind">
                   <label>
-                    Type the value from the source <input aria-label={`Typed value for ${item.label || item.item_id}`} value={typed[item.item_id] ?? ""} onChange={(e) => setTyped((t) => ({ ...t, [item.item_id]: e.target.value }))} disabled={item.decision !== null} />
+                    Type the value from the source <input aria-label={`Typed value for ${item.label || "item"}`} value={typed[item.item_id] ?? ""} onChange={(e) => setTyped((t) => ({ ...t, [item.item_id]: e.target.value }))} disabled={item.decision !== null} />
                   </label>{" "}
                   <button type="button" onClick={() => check(item)} disabled={item.decision !== null}>
                     Check entry
