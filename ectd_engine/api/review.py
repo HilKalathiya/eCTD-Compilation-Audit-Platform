@@ -4,7 +4,7 @@ import random
 import re
 import secrets
 import threading
-from collections import Counter
+from collections import Counter, defaultdict
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from fractions import Fraction
 
@@ -39,6 +39,7 @@ BAND_PERCENT = 10             # a planted wrong value with no spec range stays w
 MIN_SIBLINGS = 3              # fewer same-attribute values than this are not a distribution: the planted value then stays within BAND_PERCENT of the true one
 MAX_STEPS = 50              # a planted wrong value is the true value moved by 1..MAX_STEPS units of its last decimal
 CHALLENGES_PER_SESSION = 3    # hidden wrong values per review session
+MIN_POOL = 4                  # T-100: fewer queue items than this in a group are not a picture of how that group's values sit (all the queue's items are used, and below that the group's own members)
 BLIND_MAX_TRIES = 3           # wrong typed values per item and session before it is locked
 MAX_SESSIONS = 500            # sessions kept in memory; the oldest goes first
 CHIP_STATE_REASONS =("MISMATCH", "UNTRACED", "STALE", HUMAN_REVIEW, "DRAFT_UNCHECKED")
@@ -232,7 +233,7 @@ class _Hidden:
         self.texts = {tok for v in values for _i, _j, tok, _d in number_tokens(str(v))}
 
     def _is_hidden(self, tok):
-        if not MASK_RULES["trailing_zero"]:
+        if not MASK_RULES["trailing_zero"] and "e" not in tok.lower():          # (switched off by a test: only "98.50 = 98.5" stops working; an exponent form is still read as the number it is)
             return tok in self.texts
         d = _dec(tok)
         return d is not None and d in self.decimals
@@ -306,6 +307,53 @@ def mask_text(path, text, ids, values, secret=None):
     return "".join(out) + text[last:]
 
 
+def _centre_bin(x, sibs):
+    """Which third of the siblings x sits in, counted by distance from their median: 0 = among the third closest to the median, 2 = among the third farthest (or beyond)."""
+    ordered = sorted(sibs)
+    n = len(ordered)
+    med = ordered[n // 2] if n % 2 else (ordered[n // 2 - 1] + ordered[n // 2]) / 2
+    dist = abs(x - med)
+    return min(2, int(Fraction(sum(1 for s in sibs if abs(s - med) <= dist), n) * 3))
+
+
+def _outside_shown(x, rest, hidden):
+    """Is x below or above every sibling that the mask leaves visible (a sibling is hidden when its value is a queue value)? A group with nothing visible counts as all visible."""
+    seen = [r for r in rest if r not in hidden] or rest
+    return x < min(seen) or x > max(seen)
+
+
+def profile_of(truth, sibling_texts, hidden=()):
+    """How one queue item's true value sits among its siblings: (shape, ends in a digit no sibling ends in, third of the distance from the median or None for a value at an end, lies outside
+    the siblings the mask leaves visible, how far a NEW value at an end lies from the nearest sibling or None). None when the shape is not usable (see shape_of)."""
+    shape = shape_of(truth, sibling_texts)
+    if shape is None:
+        return None
+    v = Decimal(str(truth).strip())
+    unit = Decimal(1).scaleb(v.as_tuple().exponent)
+    try:
+        rest = [Decimal(str(t).strip()).quantize(unit, rounding=ROUND_HALF_UP) for t in sibling_texts]
+    except InvalidOperation:
+        return None
+    gap = min(abs(v - r) for r in rest) if (shape[0] or shape[1]) and not shape[2] else None
+    ordered = sorted(rest)
+    n = len(ordered)
+    med = ordered[n // 2] if n % 2 else (ordered[n // 2 - 1] + ordered[n // 2]) / 2
+    return (shape, _last_digit(v, unit) not in {_last_digit(x, unit) for x in rest}, None, _outside_shown(v, rest, set(hidden)), gap, None, abs(v - med), min(abs(v - r) for r in rest))
+
+
+def shape_of(truth, sibling_texts):
+    """The shape of a value among the siblings: (at or below the lowest, at or above the highest, another fact already has this value). None if either is not a plain number or there are
+    fewer than MIN_SIBLINGS siblings or they are all equal."""
+    try:
+        v = Decimal(str(truth).strip())
+        rest = [Decimal(str(t).strip()) for t in sibling_texts]
+    except ArithmeticError:
+        return None
+    if len(rest) < MIN_SIBLINGS or not v.is_finite() or not all(d.is_finite() for d in rest) or min(rest) == max(rest):
+        return None
+    return (v <= min(rest), v >= max(rest), v in rest)
+
+
 def build_queue(doc_blocks, snapshot, check_of):
     """The items that need a human, riskiest first. `doc_blocks` = section_doc.build_doc()["blocks"]; `check_of(fact_id)` = "PASS" | "CHECK_FAILED" | None (no source).
     Empty when every chip is VERIFIED, every highlight passes and no value is out of or near a limit. Order: risk high to low, then item id (stable)."""
@@ -347,7 +395,11 @@ def build_queue(doc_blocks, snapshot, check_of):
         row, fid = it["row"] or {}, it["fact_id"]
         sibs = [t for f, t in by_attribute.get(family_of(row), []) if f != fid] if fid and row.get("attribute") else []
         truth = X._graph_fact(snapshot, fid) if fid else None
-        items.append({"siblings": sibs, "truth": truth[0] if truth else None, "item_id": it["item_id"],  # siblings and truth: for the planted value and the masking only; never sent to the page
+        if sibs and truth:                                                    # T-100: the facts of the item's OWN source row are not siblings (that row holds the value itself, so for the smallest or largest result of a group it would show the true value as a repeat; a reader cannot tell which row an item came from)
+            where = location_of(it["row"])
+            if where["file"] and where["locator"]:                           # a row with no place is never "the same row" as another
+                sibs = [t for f, t in by_attribute.get(family_of(row), []) if f != fid and not (isinstance(snapshot.get(f), dict) and location_of(snapshot[f]) == where)]
+        items.append({"siblings": sibs, "family": "|".join(family_of(row)) if fid and row.get("attribute") else "", "truth": truth[0] if truth else None, "item_id": it["item_id"],  # siblings and truth: for the planted value and the masking only; never sent to the page
                       "fact_id": it["fact_id"], "kind": it["kind"], "label": it["label"], "unit": it["unit"], "value": it["value"],
                       "reasons": reasons, "risk": risk, "blind": bool(it["fact_id"]) and risk >= BLIND_THRESHOLD, "location": location_of(it["row"]),
                       "limit_text": str((it["row"] or {}).get("limit_text") or "") if limit_applies(it["fact_id"], it["row"]) else ""})      # limit_text: used only to keep a planted value in range; never sent to the page
@@ -365,7 +417,7 @@ def _last_digit(x, unit):
     return int(abs(x / unit).to_integral_value()) % 10
 
 
-def _draw_like_siblings(v, sibs, bounds, unit, digits, rng):
+def _draw_like_siblings(v, sibs, bounds, unit, digits, rng, pool=None, page=(), hidden=(), only=None):
     """T-099: a wrong value with the structure a real member of the group has, so no property of the group tells it from a real value.
     The structure of a value x among the siblings S (the other facts of the group) = (x is at or below the lowest of S, x is at or above the highest, x is a value another fact already has).
     A true value that is alone at an end (a new lowest or highest) gets a planted value at the same end. Every other true value gets the structure of a member of the group, drawn as often as the
@@ -429,12 +481,23 @@ def _draw_like_siblings(v, sibs, bounds, unit, digits, rng):
     theirs_far = Counter(bisect.bisect_right(stops, d) for d in reach)
 
     def fits(c, want_odd):
-        return (c != v and c.is_signed() == v.is_signed() and _digit_count(format(c, "f")) == digits and (lo_b is None or c >= lo_b) and (hi_b is None or c <= hi_b)
+        return (c != v and c.is_signed() == v.is_signed() and (pool or _digit_count(format(c, "f")) == digits) and (lo_b is None or c >= lo_b) and (hi_b is None or c <= hi_b)
                 and (_last_digit(c, unit) in unseen) == want_odd and int((c - quant[0]) / unit) % lattice == 0)
+
+    shown_elsewhere = []                                                     # T-100: group values that another item of the queue shows (a repeat of one is a repeat the page can see)
+    for x in page:
+        try:
+            shown_elsewhere.append(x.quantize(unit, rounding=ROUND_HALF_UP))
+        except InvalidOperation:
+            continue
+    shown_elsewhere = [x for x in shown_elsewhere if x in seen]
+    hidden_set = set(hidden)
 
     def propose(repeat, low, high):
         if repeat:                                                           # a real repeat is more likely for a value many facts already share: a value that n facts have is picked n + 1 times in n + 1... so weight n + 1
-            return rng.choice(quant + sorted(seen))
+            if shown_elsewhere and Fraction(rng.randrange(1 << 30), 1 << 30) < (pool["page"] if pool else Fraction(2, 3)):      # a repeat is of a value the page shows for another item of the group as often as real repeats are
+                return rng.choice(shown_elsewhere)
+            return rng.choice([x for x in quant + sorted(seen) if x not in shown_elsewhere] or quant)
         if low is True and high is True:
             return None
         rank = 0 if low is True else len(quant) if high is True else rng.randint(1, len(quant) - 1) if len(quant) > 1 else None
@@ -451,7 +514,10 @@ def _draw_like_siblings(v, sibs, bounds, unit, digits, rng):
     own = structure(v)
     pull = outer                                                             # how far past an end a new value goes: as far as a real value alone at the end does
     remaining = {}
-    if own[0] or own[1]:
+    if pool:                                                                 # T-100: the shapes of the OTHER items of this very queue (what a reader sees next to the planted value): draw one as often as they have it
+        remaining = {c: k for c, k in pool["shapes"].items() if k > 0 and not (c[0] and c[1])}      # (a draw that no value fits is dropped below: a true value that ties at an end cannot be matched by a tie)
+        pull = pool["reach"] or outer or inner
+    elif own[0] or own[1]:
         if own[2]:                                                           # tied at an end: a planted tie would be the true value itself, so a new value just past the same end (a small step, like a gap inside)
             remaining[(own[0], own[1], False)] = Fraction(1)
             pull = inner or outer
@@ -461,40 +527,85 @@ def _draw_like_siblings(v, sibs, bounds, unit, digits, rng):
         inside = classes[(False, False, True)] + classes[(False, False, False)]
         repeats = min(inside, sum(k for c, k in classes.items() if c[2]))
         remaining = {c: w for c, w in (((False, False, True), Fraction(repeats)), ((False, False, False), Fraction(inside - repeats))) if w > 0}
-    size = len(group)
-    while remaining:                                                         # draw a structure as often as the group's members have it; if no value fits it, draw another
+    scale = Fraction(sorted(spread)[len(spread) // 2]) if spread and sorted(spread)[len(spread) // 2] > 0 else Fraction(unit)          # a typical gap between neighbours: the yardstick for "as far as"
+    if only is not None:                                                     # a probe: can a value of exactly this shape be made for this item?
+        remaining = {only: Fraction(1)}
+    while remaining:                                                       # draw a structure as often as the group's members have it; if no value fits it, draw another
         pick = Fraction(rng.randrange(1 << 30), 1 << 30) * sum(remaining.values())
         for want, w in remaining.items():
             if pick < w:
                 break
             pick -= w
-        want_odd = bool(unseen) and not want[2] and rng.randrange(max(len(spread), 1)) < odd   # a new value ends in a digit nobody else ends in as often as a real member does
+        if pool:                                                             # T-100: a new value ends in a digit nobody else ends in as often as the queue's own items do
+            want_odd = bool(unseen) and not want[2] and Fraction(rng.randrange(1 << 30), 1 << 30) < pool["odd"]
+        else:
+            want_odd = bool(unseen) and not want[2] and rng.randrange(max(len(spread), 1)) < odd   # a new value ends in a digit nobody else ends in as often as a real member does
         found = []
+        twins = [m for m in pool["mimic"] if m[0] == want] if pool else []
+        if twins and want == (False, False, False):                         # a new value inside the group: look at every place on the grid and take the one that lies as far from the median and from its nearest sibling as a real item of the group does
+            _s, aim_med, aim_near = rng.choice(twins)
+            middle_of = quant[len(quant) // 2] if len(quant) % 2 else (quant[len(quant) // 2 - 1] + quant[len(quant) // 2]) / 2
+            best, scored = None, []
+            for k in range(lattice, int((quant[-1] - quant[0]) / unit), lattice):
+                c = quant[0] + k * unit
+                if c not in seen and fits(c, want_odd) and structure(c) == want:
+                    scored.append((abs(abs(c - middle_of) - aim_med) + abs(min(abs(c - s) for s in seen) - aim_near), c))
+            if scored:
+                best = min(d for d, _c in scored)
+                return format(rng.choice([c for d, c in scored if d == best]), "f")
+        if twins and want == (False, False, True):                          # a repeated value inside the group: of the values another fact has, take the one that lies as far from the median as a real item of the group does
+            _s, aim_med, _aim_near = rng.choice(twins)
+            middle_of = quant[len(quant) // 2] if len(quant) % 2 else (quant[len(quant) // 2 - 1] + quant[len(quant) // 2]) / 2
+            options = [c for c in sorted(seen) if fits(c, False) and structure(c) == want]
+            shown_ones = [c for c in options if c in shown_elsewhere]
+            if shown_ones and Fraction(rng.randrange(1 << 30), 1 << 30) < pool["page"]:
+                options = shown_ones
+            if options:
+                off = [abs(abs(c - middle_of) - aim_med) for c in options]
+                return format(rng.choice([c for c, d in zip(options, off) if d == min(off)]), "f")
         for _ in range(300):
             c = propose(want[2], want[0], want[1])
+            if c is not None:
+                c = c.quantize(unit, rounding=ROUND_HALF_UP)                 # always the decimals of the true value (a distance copied from an item with more decimals must not add any)
             if c is not None and fits(c, want_odd if not want[2] else False) and structure(c) == want:
-                if want[2] or want[0] or want[1] or not cuts:
+                if not pool and (want[0] or want[1] or want[2] or not cuts):
                     return format(c, "f")
                 found.append(c)
-        if found:                                                            # a new value inside the group: keep it with the odds that give the real spread of distances to the nearest sibling
-            near = [middle(c, seen) for c in found]
-            far = [min(abs(c - s) for s in seen) for c in found]
-            mine = Counter(bisect.bisect_right(cuts, d) for d in near)
-            mine_far = Counter(bisect.bisect_right(stops, d) for d in far)
-            weights = [Fraction(theirs[bisect.bisect_right(cuts, d)], len(placed)) / Fraction(mine[bisect.bisect_right(cuts, d)], len(found))
-                       * (Fraction(theirs_far[bisect.bisect_right(stops, e)], len(reach)) / Fraction(mine_far[bisect.bisect_right(stops, e)], len(found)) if stops else 1)
-                       for d, e in zip(near, far)]
-            pick = Fraction(rng.randrange(1 << 30), 1 << 30) * sum(weights)
-            for c, w in zip(found, weights):
-                if pick < w:
-                    return format(c, "f")
-                pick -= w
-            return format(found[-1], "f")
+        if found:                                                            # keep one of the values found with the odds that give the real spread: distance to the nearest sibling, to the median, and whether /facts still shows a sibling beyond it
+            if pool or want[2] or want[0] or want[1] or not cuts:
+                weights = [Fraction(1)] * len(found)
+            else:
+                near = [middle(c, seen) for c in found]
+                far = [min(abs(c - s) for s in seen) for c in found]
+                mine = Counter(bisect.bisect_right(cuts, d) for d in near)
+                mine_far = Counter(bisect.bisect_right(stops, d) for d in far)
+                weights = [Fraction(theirs[bisect.bisect_right(cuts, d)], len(placed)) / Fraction(mine[bisect.bisect_right(cuts, d)], len(found))
+                           * (Fraction(theirs_far[bisect.bisect_right(stops, e)], len(reach)) / Fraction(mine_far[bisect.bisect_right(stops, e)], len(found)) if stops else 1)
+                           for d, e in zip(near, far)]
+            if pool:
+                like = [m for m in pool["mimic"] if m[0] == want]            # take one real item of the queue's group with this shape as the model: the planted value lies as far from the median and from its nearest sibling as that item does
+                if like:
+                    _s, aim_med, aim_near = rng.choice(like)
+                    centre_of = quant[len(quant) // 2] if len(quant) % 2 else (quant[len(quant) // 2 - 1] + quant[len(quant) // 2]) / 2
+                    weights = [w / (1 + Fraction(abs(abs(c - centre_of) - aim_med) + abs(min(abs(c - s) for s in seen) - aim_near)) / scale) ** 4 for w, c in zip(weights, found)]
+                outs = pool["outside"][(want, True)]
+                ins = pool["outside"][(want, False)]
+                if outs + ins:
+                    flags = [_outside_shown(c, quant, hidden_set) for c in found]
+                    mine_o = Counter(flags)
+                    weights = [w * (Fraction(outs, outs + ins) if f else Fraction(ins, outs + ins)) / Fraction(mine_o[f], len(found)) for w, f in zip(weights, flags)]
+            if sum(weights) > 0:
+                pick = Fraction(rng.randrange(1 << 30), 1 << 30) * sum(weights)
+                for c, w in zip(found, weights):
+                    if pick < w:
+                        return format(c, "f")
+                    pick -= w
+                return format(found[-1], "f")
         del remaining[want]
     return None
 
 
-def perturb(value_text, rng, limit_text="", siblings=()):
+def perturb(value_text, rng, limit_text="", siblings=(), pool=None, page=(), hidden=(), only=None):
     """A deliberately wrong version of a number that looks exactly like a real one, or None when there is no such value.
     Same decimals, same digit count, same sign (the unit is not touched: the page shows the item's own unit). The value moves by 1..MAX_STEPS units of its last decimal and stays
     plausible. First choice (T-099): a value with the structure a real member of its group has (see _draw_like_siblings), inside the spec range when it has one.
@@ -522,8 +633,8 @@ def perturb(value_text, rng, limit_text="", siblings=()):
     unit = Decimal(1).scaleb(v.as_tuple().exponent)                     # one unit of the last decimal
     digits = _digit_count(str(value_text).strip())
     if len(sibs) >= MIN_SIBLINGS and any(d != v for d in sibs):
-        drawn = _draw_like_siblings(v, sibs, (limit[0], limit[1]) if limit is not None else (None, None), unit, digits, rng)
-        if drawn is not None:
+        drawn = _draw_like_siblings(v, sibs, (limit[0], limit[1]) if limit is not None else (None, None), unit, digits, rng, pool, page, hidden, only)
+        if drawn is not None or only is not None:                       # (a probe never falls back to the band)
             return drawn
     for low, high in ((v - width, v + width),):
         if limit is not None:
@@ -554,6 +665,10 @@ class ReviewStore:
         self._lock = threading.Lock()
         self._sessions = {}
         self._assigned = {}                                              # T-099: assignment id -> the plan of its queue (items, shown values, challenges), held while the assignment is open
+        self._queued = {}                                                # T-100: run id -> the queue of a run that has no finished review yet: its values are hidden from the moment the queue is built
+        self._unbuildable = set()                                        # T-100: runs whose queue could not be built and that no review is assigned to (nothing to hide that we can find)
+        self._feasible = {}                                              # T-100: which shapes of planted value each queue item can take (found by trying once per item)
+        self._attempts = {}                                              # T-100: assignment id -> {"tries": ..., "blind_ok": ...}: the blind entries count per assignment, not per session
 
     def _plan(self, items, seed):
         """The session rules applied to `items` (build_queue output): which items are planted and with what, which stay blind. Returns (items, shown, challenges). The same call with the same
@@ -570,10 +685,58 @@ class ReviewStore:
         shown, secret = {}, {}
         for i in items:
             shown[i["item_id"]] = None if i["blind"] else i["value"]
+        def make_pool(profiles, onpage, feasible=None):
+            """How the items of a group of this queue sit among their siblings (T-100), or None when there are too few of them. `feasible` = per item, the shapes a planted value can take for it."""
+            if len(profiles) < MIN_POOL:
+                return None
+            shapes = [q[0] for q in profiles]
+            target = {c: Decimal(k) / len(shapes) for c, k in Counter(shapes).items()}
+            odds = dict(target)
+            for _ in range(60):                                          # an item cannot take every shape (a tie at its own end would be its own value; a spec limit or the grid can rule one out): the others must show it more often. Fit the odds so that, over all the items of the group, each shape comes up as often as it really occurs
+                got = {c: Decimal(0) for c in odds}
+                for n, s in enumerate(shapes):
+                    able = [c for c in odds if odds[c] > 0 and not (c == s and c[2] and (c[0] or c[1])) and (feasible is None or c in feasible[n])]
+                    total = sum(odds[c] for c in able)
+                    for c in able:
+                        got[c] += odds[c] / total / len(shapes)
+                odds = {c: (odds[c] * target[c] / got[c] if got[c] > 0 else odds[c]) for c in odds}
+            weighted = {c: Fraction(w) for c, w in odds.items()}
+            repeats = [on for q, on in zip(profiles, onpage) if q[0][2]]
+            return {"shapes": weighted, "odd": Fraction(sum(1 for q in profiles if q[1]), len(profiles)), "mimic": [(q[0], q[6], q[7]) for q in profiles],          # mimic: each real item's shape, its distance from the median and from its nearest sibling
+                    "page": Fraction(sum(repeats), len(repeats)) if repeats else Fraction(1, 2),          # page: how often a repeated value is one the page shows for another item of the group
+                    "outside": Counter((q[0], q[3]) for q in profiles), "reach": [q[4] for q in profiles if q[4] is not None]}          # outside: per shape, how often the value lies outside what /facts still shows; reach: how far real new end values lie
+        every_truth = defaultdict(set)                                   # every queue value of a group, blind or not: the mask hides them everywhere, so /facts no longer shows a sibling with such a value
+        for i in items:
+            if i["fact_id"] and i.get("family") and re.fullmatch(r"-?\d+(?:\.\d+)?", truth(i)):
+                every_truth[i["family"]].add(Decimal(truth(i)))
+        shown_truths = defaultdict(list)                                # the true values of the items the page shows, by group: a planted value that repeats one of these looks like the many repeats the page has
+        for i in items:
+            if i["fact_id"] and not i["blind"] and i.get("family") and re.fullmatch(r"-?\d+(?:\.\d+)?", truth(i)):
+                shown_truths[i["family"]].append((i["item_id"], Decimal(truth(i))))
+        profiled = [(i, q, any(k != i["item_id"] and d == Decimal(truth(i)) for k, d in shown_truths.get(i.get("family"), [])))
+                    for i, q in ((i, profile_of(truth(i), i.get("siblings", ()), every_truth.get(i.get("family"), ()))) for i in eligible) if q]       # the values that could be planted: a value written in its own label can never be, and a reader can see that
+
+        def pools_of(feasible):
+            """(one pool for the whole queue, one per group): a bot judges a value against its own group."""
+            keep = lambda f: [n for n, (i, _q, _o) in enumerate(profiled) if f is None or i.get("family") == f]
+            made = lambda f: make_pool([profiled[n][1] for n in keep(f)], [profiled[n][2] for n in keep(f)], None if feasible is None else [feasible[n] for n in keep(f)])
+            return made(None), {f: made(f) for f in {i.get("family") for i, _q, _o in profiled}}
+        everyone, pools = pools_of(None)
+        probe = random.Random(0)                                         # which shapes can each item take? (found by trying; the answer does not change while the queue stays the same)
+        feasible = []
+        for i, _q, _o in profiled:
+            key = (i["item_id"], tuple(i.get("siblings", ())), i.get("limit_text", ""), tuple(sorted(every_truth.get(i.get("family"), ()))))
+            if key not in self._feasible:
+                use = pools.get(i.get("family")) or everyone
+                page0 = [d for k, d in shown_truths.get(i.get("family"), []) if k != i["item_id"]]
+                self._feasible[key] = {c for c in (use["shapes"] if use else ()) if perturb(i["value"], probe, i.get("limit_text", ""), i.get("siblings", ()), use, page0, every_truth.get(i.get("family"), ()), c) is not None}
+            feasible.append(self._feasible[key])
+        everyone, pools = pools_of(feasible)
         for p in rng.sample(eligible, len(eligible)):                    # the first CHALLENGES_PER_SESSION that have a plausible wrong value are used
             if len(secret) >= CHALLENGES_PER_SESSION:
                 break
-            wrong = perturb(p["value"], rng, p.get("limit_text", ""), p.get("siblings", ()))
+            page = [d for k, d in shown_truths.get(p.get("family"), []) if k != p["item_id"]]
+            wrong = perturb(p["value"], rng, p.get("limit_text", ""), p.get("siblings", ()), pools.get(p.get("family")) or everyone, page, every_truth.get(p.get("family"), ()))
             if wrong is not None:
                 shown[p["item_id"]] = wrong
                 secret[p["item_id"]] = secrets.token_hex(8)
@@ -588,9 +751,11 @@ class ReviewStore:
                     i["blind"], shown[i["item_id"]], changed = False, i["value"], True
         return items, shown, secret
 
-    def start(self, run_id, user_id, items, seed=None, assignment=None):
-        """New session over `items` (build_queue output). At most ONE session stays open per user and run: an older open one is closed without a score. `assignment` = the id of the
-        REVIEW_ASSIGNED row this session belongs to (the app requires one). `seed` fixes the traps (see _plan). Items get opaque refs, new for every session."""
+    def start(self, run_id, user_id, items, seed=None, assignment=None, prior=None):
+        """New session over `items` (build_queue output). At most ONE session stays open per user and run: an older open one is closed WITHOUT a score and can never be asked for one
+        (T-100: it is "replaced"). `assignment` = the id of the REVIEW_ASSIGNED row this session belongs to (the app requires one). `seed` fixes the traps (see _plan). Items get opaque
+        refs, new for every session. T-100: the blind tries and the matches belong to the ASSIGNMENT (a new session continues them, it does not reset them); `prior` = {fact id: (tries,
+        matched)} read back from the ledger, so a restart of the server does not reset them either."""
         items, shown, secret = self._plan(items, seed)
         for i in items:
             i["ref"] = "i-" + secrets.token_hex(6)                       # opaque, different in every session: the page never sees a fact id
@@ -599,11 +764,37 @@ class ReviewStore:
             for old in self._sessions.values():
                 if old["run_id"] == run_id and old["user_id"] == user_id and not old["finished"]:
                     old["finished"] = True
+                    old["replaced"] = True
             while len(self._sessions) >= MAX_SESSIONS:
                 self._sessions.pop(next(iter(self._sessions)))
-            self._sessions[sid] = {"run_id": run_id, "user_id": user_id, "items": items, "shown": shown, "challenges": secret, "decided": {}, "blind_ok": set(),
-                                   "tries": {}, "finished": False, "assignment": assignment}
+            att = self._attempts.setdefault(assignment or f"{run_id}|{user_id}", {"tries": {}, "blind_ok": set()})
+            for i in items:
+                used, matched = (prior or {}).get(i["fact_id"], (0, False)) if i["fact_id"] else (0, False)
+                att["tries"][i["item_id"]] = max(att["tries"].get(i["item_id"], 0), used)
+                if matched:
+                    att["blind_ok"].add(i["item_id"])
+            self._sessions[sid] = {"run_id": run_id, "user_id": user_id, "items": items, "shown": shown, "challenges": secret, "decided": {}, "blind_ok": att["blind_ok"],
+                                   "tries": att["tries"], "finished": False, "replaced": False, "scored": False, "assignment": assignment}
         return sid
+
+    def hold_queue(self, run_id, items):
+        """T-100: hide the values of a run's queue from the moment it is built, for everyone, until a finished review covers it (an assignment hides them the same way, with its traps)."""
+        with self._lock:
+            self._queued[run_id] = {"run_id": run_id, "user_id": None, "items": items, "shown": {i["item_id"]: i["value"] for i in items}, "challenges": {}}
+
+    def queue_known(self, run_id):
+        return run_id in self._queued or run_id in self._unbuildable
+
+    def skip_queue(self, run_id):
+        with self._lock:
+            self._unbuildable.add(run_id)
+
+    def release_queues(self, still_uncovered):
+        """Forget the queue of every run that a finished review covers now."""
+        with self._lock:
+            for r in [r for r in self._queued if r not in still_uncovered]:
+                del self._queued[r]
+            self._unbuildable &= set(still_uncovered)
 
     def hold_assignment(self, assignment, run_id, user_id, items, seed=None):
         """T-099: from the moment a review is assigned, its queue values are hidden on every route. The store keeps the plan (the same one the session will use) so the middleware knows
@@ -709,18 +900,24 @@ class ReviewStore:
         """Close the session once every item has a decision. Returns the score: challenges caught n/k and wrong rejections n/m (never which items), and PASS or FAIL."""
         with self._lock:
             s = self.get(sid, run_id)
+            if s.get("replaced"):
+                raise ReviewError(409, "SESSION_REPLACED", "this session was replaced by a newer sign-in: it has no result")
             if s["finished"]:
                 raise ReviewError(409, "SESSION_FINISHED", "this review session is finished")
             if len(s["decided"]) < len(s["items"]):
                 raise ReviewError(409, "UNDECIDED_ITEMS", "every item needs a decision before the session can finish")
-            s["finished"] = True
+            s["finished"] = s["scored"] = True
             return self.score(s)
 
     def summary(self, sid, run_id):
-        s = self.get(sid, run_id)
-        if not s["finished"]:
-            raise ReviewError(409, "SESSION_OPEN", "the summary is shown after the session is finished")
-        return self.score(s)
+        """T-100: only a session that was really finished (every item decided, then /finish) has a result; an open one or one that a newer sign-in replaced has none (409)."""
+        with self._lock:
+            s = self.get(sid, run_id)
+            if s.get("replaced"):
+                raise ReviewError(409, "SESSION_REPLACED", "this session was replaced by a newer sign-in: it has no result")
+            if not s["finished"] or not s["scored"]:
+                raise ReviewError(409, "SESSION_OPEN", "the summary is shown after the session is finished")
+            return self.score(s)
 
     def hidden(self, run_id=None):
         """Item ids (a fact id, or "n:<block>:<k>") that belong to the queue of a session that is still open (on `run_id`, or on any run when None).
@@ -733,7 +930,7 @@ class ReviewStore:
         """(ids, values, secret) of every open session on any run, the input of mask_response. ids = item ids, fact ids and refs. values = every value text of the items (the chip's, the true one
         and the one shown). secret = only what the reviewer must not see on the review page: the true value of each blind item and of each planted item."""
         with self._lock:
-            sessions = [s for s in self._sessions.values() if not s["finished"]] + list(self._assigned.values())          # T-099: an assigned review hides its values before any session exists
+            sessions = [s for s in self._sessions.values() if not s["finished"]] + list(self._assigned.values()) + list(self._queued.values())          # T-099: an assigned review hides its values before any session exists; T-100: so does any run's queue that no finished review covers
             ids, values, secret = set(), set(), set()
             for s in sessions:
                 for i in s["items"]:
@@ -785,6 +982,20 @@ def open_assignments(rows):
         else:
             closed.add(body["assignment"])
     return [a for k, a in opened.items() if k not in closed]
+
+
+def blind_history(rows, assignment):
+    """{fact id: (tries used, matched)} of the blind entries already logged under an assignment (REVIEW_BLIND rows). A new session, or a restarted server, continues these: signing in again
+    is never a way to get more tries (T-100)."""
+    out = {}
+    for r in rows:
+        body = _body(r) if r[3] == ledger_run.REVIEW_BLIND else None
+        if not body or body.get("assignment") != assignment or not body.get("fact_id"):
+            continue
+        used, matched = out.get(body["fact_id"], (0, False))
+        if not matched:
+            out[body["fact_id"]] = (used + 1, bool(body.get("match")))
+    return out
 
 
 def fact_set_hash(items):

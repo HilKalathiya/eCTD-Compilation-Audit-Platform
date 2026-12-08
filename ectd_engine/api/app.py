@@ -550,9 +550,9 @@ def create_app(settings=None):
                 rows = core.fetch_rows(conn, cfg.table)
             finally:
                 conn.close()
-        except Exception:
+        except Exception:                                                     # T-100: fail closed. If the ledger cannot be read nothing is known about what must be hidden, so nothing is served
             log.warning("review assignments could not be read from the ledger")
-            return None
+            return "the ledger cannot be read, so it is not known which values must be hidden: nothing is served until it can"
         opened = review.open_assignments(rows)
         store.release_assignments({a["assignment"] for a in opened})
         for a in opened:
@@ -564,6 +564,19 @@ def create_app(settings=None):
             except Exception:
                 log.warning("a review is assigned but its queue could not be built")
                 return "a review is assigned but its queue cannot be built, so its values cannot be hidden: nothing is served until it can"
+        # T-100: a run's queue values are hidden from the moment the queue is built (not only from an assignment) until a finished review covers the run
+        covered = {(review._body(r) or {}).get("run_id") for r in rows if r[3] == ledger_run.REVIEW_CHALLENGE_RESULT}
+        runs = list(dict.fromkeys((review._body(r) or {}).get("run_id") for r in rows if r[3] == "RENDER"))
+        uncovered = {r for r in runs if r and r not in covered}
+        store.release_queues(uncovered)
+        for run_id in sorted(uncovered):
+            if store.queue_known(run_id):
+                continue
+            try:
+                store.hold_queue(run_id, queue_for(run_id))
+            except Exception:                                                 # a run with no document or no readable facts has no queue we can find; it is looked at again after a restart
+                log.warning("the queue of run %s could not be built (nothing assigned to it)", run_id)
+                store.skip_queue(run_id)
         return None
 
     def review_log(run_id, user_id, event_type, sid, payload):
@@ -584,7 +597,8 @@ def create_app(settings=None):
         conn = cfg.connect()
         try:
             check_login(conn, key(), req.user_id, req.password, "review start", run_id)      # T-096: an unregistered user or a wrong password = 401, lock-out as for /sign
-            mine = [a for a in review.open_assignments(core.fetch_rows(conn, cfg.table)) if a["run_id"] == run_id and a["user_id"] == req.user_id]
+            rows = core.fetch_rows(conn, cfg.table)
+            mine = [a for a in review.open_assignments(rows) if a["run_id"] == run_id and a["user_id"] == req.user_id]
         finally:
             conn.close()
         if not mine:                                                          # T-099: a review needs an assignment; a finished one is used up and a retry needs a new one
@@ -592,7 +606,7 @@ def create_app(settings=None):
                                                                                 "(python -m ectd_engine.api.review assign --run <run> --user <you>)"})
         aid = mine[-1]["assignment"]
         items = store.held_source(aid) or queue_for(run_id)                  # the queue the assignment was planned from
-        sid = store.start(run_id, req.user_id, items, seed=seed_for(req.user_id, items), assignment=aid)          # T-099: the traps are fixed per user and fact set; only one session stays open
+        sid = store.start(run_id, req.user_id, items, seed=seed_for(req.user_id, items), assignment=aid, prior=review.blind_history(rows, aid))          # T-099: the traps are fixed per user and fact set; only one session stays open
         review_log(run_id, req.user_id, ledger_run.REVIEW_SESSION_START, sid, {"count": len(items), "assignment": aid})
         log.info("review session started: run %s, %s items", run_id, len(items))
         return {"run_id": run_id, "session_id": sid, "session_ref": review.public_ref(sid), "items": store.public_items(sid, run_id), "count": str(len(items)), "note": NOT_LOCAL_NOTE}
@@ -622,7 +636,7 @@ def create_app(settings=None):
             match, left = store.blind(req.session_id, run_id, req.item_id, req.typed, g[0])
         except review.ReviewError as e:
             raise review_fail(e)
-        review_log(run_id, sess["user_id"], ledger_run.REVIEW_BLIND, req.session_id, {"fact_id": item["fact_id"], "match": match, "typed": req.typed.strip()[:100]})
+        review_log(run_id, sess["user_id"], ledger_run.REVIEW_BLIND, req.session_id, {"assignment": sess.get("assignment"), "fact_id": item["fact_id"], "match": match, "typed": req.typed.strip()[:100]})
         return {"match": match, "tries_left": str(left)}
 
     def decide(run_id, req, action, event_type):

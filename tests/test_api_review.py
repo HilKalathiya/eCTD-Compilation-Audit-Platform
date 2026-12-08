@@ -583,7 +583,7 @@ class Masking(ReviewBase):
 
     def test_a_bot_that_reads_the_document_during_a_session_gets_nulls(self):
         before = self.doc_values()
-        self.assertEqual(before[FID_B], "36")
+        self.assertIsNone(before[FID_B])                                                                     # T-100: hidden from the moment the queue is built, before any assignment or session
         sess = self.session()
         during = self.doc_values()
         self.assertEqual({f: during[f] for f in (FID_A, FID_B, D36, D24, FID_L)}, {f: None for f in (FID_A, FID_B, D36, D24, FID_L)})
@@ -592,7 +592,7 @@ class Masking(ReviewBase):
         self.assertEqual(self.doc_values()[FID_B], "36")                                                     # finished: the values are back
 
     def test_facts_show_no_value_for_a_queue_item_while_the_session_is_open(self):
-        self.assertEqual(self.client.get(f"/facts/{FID_B}?run_id={self.run_id}").json()["fact"]["value_text"], "36")
+        self.assertIsNone(self.client.get(f"/facts/{FID_B}?run_id={self.run_id}").json()["fact"]["value_text"])          # T-100: already hidden before the session (the queue exists)
         sess = self.session()
         fact = self.client.get(f"/facts/{FID_B}?run_id={self.run_id}").json()["fact"]
         self.assertIsNone(fact["value_text"])
@@ -616,7 +616,7 @@ class Masking(ReviewBase):
         html = self.html.read_text(encoding="utf-8").replace("</body>", "<p>about 7 patients</p></body>")
         self.html.write_text(html, encoding="utf-8")
         loose = lambda: [c["value"] for b in self.client.get(f"/sections/{self.run_id}/doc").json()["blocks"] for c in b["content"] if c["type"] == "chip" and not c["fact_id"]]
-        self.assertEqual(loose(), ["7"])
+        self.assertEqual(loose(), [None])                                                                    # T-100: hidden as soon as the queue holds it
         self.session()
         self.assertEqual(loose(), [None])
 
@@ -923,8 +923,7 @@ class RouteWalk(ReviewBase):
                 app = self.planted_app()
                 _routes, _calls, leaks = self.walk(app, TestClient(app, raise_server_exceptions=False))
                 self.assertIn(route, {p for p, _w in leaks}, f"the walk did not notice that the {rule} rule is off")
-                also = {"/zz/exp"} if rule == "trailing_zero" else set()                            # comparing by text instead of by number also misses 9.85e1 (= 98.5)
-                self.assertEqual({p for p, _w in leaks} - {route}, also, rule)                      # and no other route leaks
+                self.assertEqual({p for p, _w in leaks} - {route}, set(), rule)                     # and no other route leaks (T-100: strict again, no allowed leak)
 
     def test_a_review_that_is_only_assigned_already_hides_every_route(self):
         """T-099: from the REVIEW_ASSIGNED row on, with no session at all, no GET route shows a queue number. Planted: the store does not keep the assignment's plan -> the walk fails."""
@@ -966,7 +965,7 @@ class RouteWalk(ReviewBase):
             return {"fact_id": FID_B, "value_text": "36", "month": "36", "note": "assay was 98.5 percent", "numbers": ["96.00"], "other": "unrelated"}
 
         client = TestClient(app)
-        self.assertEqual(client.get("/zz-later/x").json()["value_text"], "36")                # no session: untouched
+        self.assertIsNone(client.get("/zz-later/x").json()["value_text"])                     # T-100: masked before any session too (the queue exists)
         self.session()
         j = client.get("/zz-later/x").json()
         self.assertEqual((j["value_text"], j["month"], j["note"], j["numbers"]), (None, None, None, None))
@@ -1009,7 +1008,7 @@ class RealRunBlind(unittest.TestCase):
         self.assertEqual({i["fact_id"] for i in items if not i["blind"]}, forced_plain)
 
         store = review.ReviewStore()
-        sid = store.start("real", "alice", items, seed="real-run-seed")
+        sid = store.start("real", "alice", items, seed="real-run-seed", assignment="A-first")
         inner = store._sessions[sid]["items"]
         shown = {i["item_id"]: p for i, p in zip(inner, store.public_items(sid, "real"))}
         challenges = set(store.challenge_items(sid))
@@ -1042,7 +1041,7 @@ class RealRunBlind(unittest.TestCase):
         for it in inner:                                                   # a reader of the source decides correctly: accept the true ones, reject the planted ones
             store.decide(sid, "real", it["ref"], "reject" if it["item_id"] in challenges else "accept")
         self.assertEqual(store.finish(sid, "real")["result"], "PASS")
-        again = store.start("real", "alice", items, seed="real-run-seed")                  # T-099: a wrong blind entry is a miss, even when the reviewer then types it right and does everything else right
+        again = store.start("real", "alice", items, seed="real-run-seed", assignment="A-second")                  # T-099: a wrong blind entry is a miss, even when the reviewer then types it right and does everything else right (T-100: a new assignment, so the tries start again)
         for it in store._sessions[again]["items"]:
             truth = X._graph_fact(forced, it["fact_id"])[0]
             if it["blind"]:

@@ -104,7 +104,7 @@ class Assignments(ReviewBase):
 
     def test_the_values_are_hidden_from_the_assignment_until_the_finish_with_or_without_a_session(self):
         free = self.chips()
-        self.assertEqual((free[FID_B], free[D36]), ("36", "96.00"))                                    # nothing assigned: the document shows its numbers
+        self.assertEqual((free[FID_B], free[D36]), (None, None))                                       # T-100: nothing assigned yet, but the queue exists: its numbers are hidden already
         self.assign()
         hidden = self.chips()                                                                          # assigned, no session yet
         self.assertEqual({v for k, v in hidden.items() if k in (FID_B, D36, D24)}, {None})
@@ -173,7 +173,7 @@ class Assignments(ReviewBase):
             return Response(b"%PDF-1.4", media_type="application/pdf")
 
         client = TestClient(app)
-        self.assertEqual((client.get("/zz/html").status_code, client.get("/zz/pdf").status_code), (200, 200))      # nothing assigned: as before
+        self.assertEqual((client.get("/zz/html").status_code, client.get("/zz/pdf").status_code), (406, 406))      # T-100: the queue exists, so its values are hidden and these cannot be checked
         self.assign()
         self.assertEqual((client.get("/zz/html").status_code, client.get("/zz/pdf").status_code), (406, 406))
         self.assertEqual(client.get("/runs").status_code, 200)                                          # JSON is fine
@@ -214,7 +214,7 @@ class NoShortcuts(ReviewBase):
     def test_the_pre_session_bot_does_work_when_the_hiding_starts_only_with_the_session(self):
         """Independence check: with no hiding before the session (the old behaviour) the same bot finds every trap."""
         self.assign()
-        with mock.patch.object(review.ReviewStore, "hold_assignment", lambda *a, **k: None):
+        with mock.patch.object(review.ReviewStore, "hold_assignment", lambda *a, **k: None), mock.patch.object(review.ReviewStore, "hold_queue", lambda *a, **k: None):
             read, flagged, traps = self.pre_session_bot()
         self.assertTrue(read)
         self.assertEqual(flagged, traps)
@@ -529,19 +529,21 @@ class RealRunDetectors(unittest.TestCase):
         failed = [m for m in (self.check(name, *self.rates(bot)) for name, bot in BOTS.items()) if m]
         self.assertEqual(failed, [])
 
-    def test_the_logistic_bot_trained_on_half_the_sessions_and_tested_on_the_other_half(self):
-        half = self.SESSIONS // 2
-        train, test = self.runs[:half], self.runs[half:]
-        rows, labels = [], []
-        for run in train:
-            for fid, w, planted in run:
-                rows.append(features(w, self.others[fid]))
-                labels.append(1 if planted else 0)
-        model = train_logistic(rows, labels)
-        normal_scores = sorted(score_logistic(model, r) for r, y in zip(rows, labels) if not y)
-        cut = normal_scores[int(len(normal_scores) * 0.8)]                                                # flags the top fifth of what it scores on normal items
-        bot = lambda w, S: score_logistic(model, features(w, S)) >= cut
-        self.assertIsNone(self.check("logistic (trained on half, tested on half)", *self.rates(bot, test)))
+    def test_the_logistic_bot_trained_on_half_the_items_and_tested_on_the_other_half(self):
+        """T-100: split by ITEM, not by session. Every item shows the same true value in all sessions and only the planted values change, so a bot trained on half the sessions has seen each true
+        value many times and flags per item (all or nothing): the traps would then have to equal the true value to pass. The threshold is set on the test half's own normal scores."""
+        records = [(fid, w, planted) for run in self.runs for fid, w, planted in run]
+        facts = sorted({fid for fid, _w, _p in records})
+        odd = set(facts[1::2])
+        for way, (train, test) in enumerate((([r for r in records if r[0] in odd], [r for r in records if r[0] not in odd]),
+                                               ([r for r in records if r[0] not in odd], [r for r in records if r[0] in odd])), 1):
+            model = train_logistic([features(w, self.others[fid]) for fid, w, _p in train], [1 if p else 0 for _f, _w, p in train])
+            scored = [(score_logistic(model, features(w, self.others[fid])), p) for fid, w, p in test]
+            normal = sorted(s for s, p in scored if not p)
+            cut = normal[int(len(normal) * 0.8)]
+            caught, planted_n = sum(1 for s, p in scored if p and s >= cut), sum(1 for _s, p in scored if p)
+            flagged, normal_n = sum(1 for s, p in scored if not p and s >= cut), len(normal)
+            self.assertIsNone(self.check(f"logistic (trained on half the items, tested on the other half, way {way})", caught, planted_n, flagged, normal_n))
 
     def test_each_detector_can_fire(self):
         """Independence check: every bot flags what it is built to find (on a made-up group, only to show it is not an empty bot)."""
@@ -559,7 +561,7 @@ class RealRunDetectors(unittest.TestCase):
     def test_the_whole_test_can_fail_when_the_traps_ignore_the_structure(self):
         """Independence check: the T-098 style planted values (always a new value strictly inside the group's range) are caught by the edge bots, the repeat bots or the last-digit bot
         well above the normal rate, so a pass above is not an empty test."""
-        def inside_only(v, sibs, bounds, unit, digits, rng):
+        def inside_only(v, sibs, bounds, unit, digits, rng, *more):
             xs = sorted({d.quantize(unit) for d in sibs})
             for _ in range(200):
                 c = rng.choice(xs) + rng.choice((1, -1)) * rng.randint(1, 9) * unit
