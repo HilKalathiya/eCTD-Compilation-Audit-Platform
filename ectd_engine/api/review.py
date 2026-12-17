@@ -245,26 +245,35 @@ class _Hidden:
         return self._is_hidden(str(node))
 
 
-def _scrub(node, hid, tied, key):
+FREE_TEXT_WORDS = 4          # T-101: a text of this many words or more is prose (a note, a definition): it is the only place a value is matched by its number inside a normal fact's own answer
+
+
+def _scrub(node, hid, tied, key, normal=False):
     if isinstance(node, dict):
         tied = tied or any(isinstance(x, str) and x in hid.ids for x in node.values())          # this object names a queue item: every value field in it (and below it) is derived from it
+        fid = node.get("fact_id")
+        normal = not tied and (normal or (isinstance(fid, str) and bool(fid.strip()) and fid not in hid.ids))          # T-101: this object is tied to a fact that is NOT in a queue: its own values are its own (hide by fact id, not by value)
         keep = hid.keep_shown and node.get("blind") is False and "item_id" in node               # the review page's own item: the value it shows is the page's, not a leak
         out = {}
         for k, x in node.items():
             name = k
-            if MASK_RULES["keys"] and isinstance(k, str) and k not in hid.ids and hid.hits(k) and _scrub(k, hid, tied, None) is None:      # a number used as a key ({"98.5": ...}) is renamed
+            if MASK_RULES["keys"] and not normal and isinstance(k, str) and k not in hid.ids and hid.hits(k) and _scrub(k, hid, tied, None) is None:      # a number used as a key ({"98.5": ...}) is renamed
                 name = HIDDEN_TEXT
                 while name in out or name in node:
                     name += "_"
-            out[name] = x if keep and k == "value" else _scrub(x, hid, tied, k)
+            out[name] = x if keep and k == "value" else _scrub(x, hid, tied, k, normal)
         return out
     if isinstance(node, list):
-        return None if key in DERIVED_KEYS and tied else [_scrub(x, hid, tied, key) for x in node]
+        return None if key in DERIVED_KEYS and tied else [_scrub(x, hid, tied, key, normal) for x in node]
     if isinstance(node, bool) or node is None:
         return node
+    if normal and not isinstance(node, str):
+        return node                                                                              # T-101: a number of a normal fact is that fact's own
     if isinstance(node, str):
         if node in hid.ids:
             return node
+        if normal and (key in DERIVED_KEYS or len(node.split()) < FREE_TEXT_WORDS):
+            return node                                                                          # T-101: a short field of a normal fact (its value, limit, unit, place) is its own; only prose is matched by value
         hits = hid.hits(node)
         if key in DERIVED_KEYS and (tied or hits):
             return None
@@ -386,6 +395,10 @@ def build_queue(doc_blocks, snapshot, check_of):
     for fid, row in snapshot.items():
         if isinstance(row, dict) and row.get("attribute") and limit_applies(fid, row) and row.get("value_text") not in (None, ""):
             by_attribute.setdefault(family_of(row), []).append((fid, str(row["value_text"])))
+    by_unit = {}                                                          # T-102: every real value of the fact store with this unit (whatever the attribute): where a planted value is drawn from
+    for fid, row in snapshot.items():
+        if isinstance(row, dict) and row.get("attribute") and limit_applies(fid, row) and row.get("value_text") not in (None, ""):
+            by_unit.setdefault(str(row.get("unit") or ""), []).append((fid, str(row["value_text"])))
     items = []
     for it in found.values():
         if not it["reasons"]:
@@ -399,7 +412,9 @@ def build_queue(doc_blocks, snapshot, check_of):
             where = location_of(it["row"])
             if where["file"] and where["locator"]:                           # a row with no place is never "the same row" as another
                 sibs = [t for f, t in by_attribute.get(family_of(row), []) if f != fid and not (isinstance(snapshot.get(f), dict) and location_of(snapshot[f]) == where)]
-        items.append({"siblings": sibs, "family": "|".join(family_of(row)) if fid and row.get("attribute") else "", "truth": truth[0] if truth else None, "item_id": it["item_id"],  # siblings and truth: for the planted value and the masking only; never sent to the page
+        here = location_of(it["row"]) if fid and it["row"] else None
+        same_unit = [t for f, t in by_unit.get(str(row.get("unit") or it["unit"] or ""), []) if f != fid and not (here and here["file"] and here["locator"] and isinstance(snapshot.get(f), dict) and location_of(snapshot[f]) == here)] if truth else []
+        items.append({"unit_values": same_unit, "siblings": sibs, "family": "|".join(family_of(row)) if fid and row.get("attribute") else "", "truth": truth[0] if truth else None, "item_id": it["item_id"],  # siblings and truth: for the planted value and the masking only; never sent to the page
                       "fact_id": it["fact_id"], "kind": it["kind"], "label": it["label"], "unit": it["unit"], "value": it["value"],
                       "reasons": reasons, "risk": risk, "blind": bool(it["fact_id"]) and risk >= BLIND_THRESHOLD, "location": location_of(it["row"]),
                       "limit_text": str((it["row"] or {}).get("limit_text") or "") if limit_applies(it["fact_id"], it["row"]) else ""})      # limit_text: used only to keep a planted value in range; never sent to the page
@@ -605,6 +620,105 @@ def _draw_like_siblings(v, sibs, bounds, unit, digits, rng, pool=None, page=(), 
     return None
 
 
+PAGE_DRAWS = 4             # T-101: how many planted-value candidates are drawn for one item before the one that looks most like a real item of its page group is kept
+PAGE_FEATURE_NAMES = ("end", "repeat", "middle", "unseen digit", "biggest gap", "0 or 5", "close", "far", "3 MAD")      # T-103: the nine features of a look (see _page_look)
+PAGE_FIT_ROUNDS = 400      # T-103: rounds of the fit that makes the planted values show each look feature as often as the real items of the page do
+PAGE_THETA = Decimal(14)     # T-103: no look feature is ever weighted by more than e**14 (or less than e**-14): a feature no real value can give stays unmatched instead of running away
+PAGE_REAL = 300              # T-103: at most this many real values of the same unit (rounded to the true value's decimals, spread evenly over their range) are the planted-value candidates
+PAGE_REPEAT_BOOST = 10       # T-101: percent of the models that are not repeats (and could have been) which are drawn as a repeat anyway (measured on the real forced queue: without it the planted repeats fall about 5 points short of the real ones)
+PAGE_PASSES = 5           # T-101: how many times every planted value is picked again once the others are known
+PAGE_GRID = 200             # T-101: how many extra candidates are spread over the item's own range
+MIN_PAGE = 4                 # T-101: fewer other shown values than this in a page group (items with the same unit) are not a picture a reader can judge: no page matching then
+
+
+def _page_median(xs):
+    xs = sorted(xs)
+    n = len(xs)
+    return xs[n // 2] if n % 2 else (xs[n // 2 - 1] + xs[n // 2]) / 2
+
+
+def _page_digit(x, text):
+    unit = Decimal(1).scaleb(Decimal(text).as_tuple().exponent)
+    return int(abs(x / unit).to_integral_value()) % 10
+
+
+def _page_stats(shown, text):
+    """What does not depend on the value being judged: the median, the spread (MAD), the typical distance between neighbours, the biggest gap, the ends and the last digits the others end in."""
+    med = _page_median(shown)
+    ordered = sorted(shown)
+    low, high = max(zip(ordered, ordered[1:]), key=lambda ab: ab[1] - ab[0])
+    typical = _page_median([min(abs(s - t) for j, t in enumerate(shown) if j != i) for i, s in enumerate(shown)])
+    return {"shown": set(shown), "lo": ordered[0], "hi": ordered[-1], "med": med, "mad": _page_median([abs(s - med) for s in shown]), "typ": typical, "gap": (low, high),
+            "digits": {_page_digit(s, text) for s in shown}, "list": shown}
+
+
+def _page_look(x, st, text):
+    near = min(abs(x - s) for s in st["list"])
+    return (x <= st["lo"] or x >= st["hi"], x in st["shown"], abs(x - st["med"]) <= st["mad"], _page_digit(x, text) not in st["digits"], st["gap"][0] < x < st["gap"][1],
+            _page_digit(x, text) in (0, 5), 0 < near <= st["typ"] / 2, st["typ"] > 0 and near >= 2 * st["typ"], st["mad"] > 0 and abs(x - st["med"]) > 3 * st["mad"])
+
+
+def page_features(x, shown, text):
+    """What a reader sees of one value among the other values the page shows for its unit: (at or past an end, a value another item shows, nearer the middle than a typical item, ends in a digit no other
+    value ends in, lies inside the biggest gap, ends in 0 or 5, lies close to a neighbour, lies far from every value, lies more than 3 MAD from the median). The others are read to the decimals
+    of `text`. `shown` must hold at least two values."""
+    return _page_look(x, _page_stats(shown, text), text)
+
+
+def _page_options(p, candidates, items, shown, traps=(), plantable=None):
+    """T-103: for item `p`: ([(candidate, its look among the page's other values for its unit)], [the looks of the real items of that page group]), or None when the page group is too small for a reader
+    to judge (fewer than MIN_PAGE others) or there is no candidate. The page group is the items that show a value with the same unit (what the page prints), not the item's family. A real item (not a
+    planted one) is a model, and its look is taken among the values the page really shows (the other planted values included)."""
+    num = lambda t: re.fullmatch(r"-?\d+(?:\.\d+)?", str(t or "")) is not None
+    group = [i for i in items if i is not p and not i["blind"] and i["unit"] == p["unit"] and num(shown.get(i["item_id"])) and num(i.get("truth") or i["value"])]
+    cands = [c for c in dict.fromkeys(candidates) if num(c)]
+    models = [i for i in group if i["item_id"] not in traps and (plantable is None or i["item_id"] in plantable)]          # T-102: a model is an item that could have been planted (a count or a number written elsewhere on the page never is, and a reader sees it is different)
+    if len(group) < MIN_PAGE or not cands or not models:
+        return None
+    now = {i["item_id"]: Decimal(shown[i["item_id"]]) for i in group}
+    stand_in = Decimal(str(shown[p["item_id"]])) if num(shown.get(p["item_id"])) else Decimal(str(p.get("truth") or p["value"]))          # p's value on the page for now
+    looks = []
+    for i in models:
+        others = [t for k, t in now.items() if k != i["item_id"]] + [stand_in]
+        looks.append(page_features(now[i["item_id"]], others, str(shown[i["item_id"]])))
+    stats = _page_stats([now[i["item_id"]] for i in group], cands[0])
+    return [(c, _page_look(Decimal(c), stats, c)) for c in cands], looks
+
+
+def _page_weight(theta, look):
+    return sum((t for t, on in zip(theta, look) if on), Decimal(0)).exp()
+
+
+def _page_fit(pair_looks, target):
+    """T-103: weights theta (one per look feature) so that, among all the (item, real value) pairs a queue offers, drawing a pair with odds exp(sum of theta over the look's features) gives each feature
+    as often as the real items of the page have it (`target` = those rates). Each feature is matched on its own, which is what a single-feature reader sees. Decimal only."""
+    theta = [Decimal(0)] * len(target)
+    for _ in range(PAGE_FIT_ROUNDS):
+        w = [_page_weight(theta, look) for look in pair_looks]
+        z = sum(w)
+        for f in range(len(theta)):
+            got = sum((wi for wi, look in zip(w, pair_looks) if look[f]), Decimal(0)) / z
+            theta[f] = max(-PAGE_THETA, min(PAGE_THETA, theta[f] + (target[f] - got) * 2))
+    return theta
+
+
+def _page_pick(p, candidates, items, shown, rng, traps=(), plantable=None, theta=None):
+    """T-103: one planted-value candidate for item `p` (None if it has none): drawn with odds exp(theta . look), or uniformly where the page group is too small to judge (or no theta)."""
+    options = _page_options(p, candidates, items, shown, traps, plantable)
+    if options is None or theta is None:
+        return rng.choice(candidates) if candidates else None
+    return _draw_weighted(options[0], [_page_weight(theta, look) for _c, look in options[0]], rng)
+
+
+def _draw_weighted(pairs, weights, rng):
+    pick = Decimal(rng.randrange(1 << 30)) / (1 << 30) * sum(weights)
+    for (c, _look), w in zip(pairs, weights):
+        if pick < w:
+            return c
+        pick -= w
+    return pairs[-1][0]
+
+
 def perturb(value_text, rng, limit_text="", siblings=(), pool=None, page=(), hidden=(), only=None):
     """A deliberately wrong version of a number that looks exactly like a real one, or None when there is no such value.
     Same decimals, same digit count, same sign (the unit is not touched: the page shows the item's own unit). The value moves by 1..MAX_STEPS units of its last decimal and stays
@@ -666,8 +780,7 @@ class ReviewStore:
         self._sessions = {}
         self._assigned = {}                                              # T-099: assignment id -> the plan of its queue (items, shown values, challenges), held while the assignment is open
         self._queued = {}                                                # T-100: run id -> the queue of a run that has no finished review yet: its values are hidden from the moment the queue is built
-        self._unbuildable = set()                                        # T-100: runs whose queue could not be built and that no review is assigned to (nothing to hide that we can find)
-        self._feasible = {}                                              # T-100: which shapes of planted value each queue item can take (found by trying once per item)
+        self._theta = {}                                                 # T-103: queue fingerprint -> the look-feature weights that make planted values look like the real items (found once per queue)
         self._attempts = {}                                              # T-100: assignment id -> {"tries": ..., "blind_ok": ...}: the blind entries count per assignment, not per session
 
     def _plan(self, items, seed):
@@ -685,61 +798,45 @@ class ReviewStore:
         shown, secret = {}, {}
         for i in items:
             shown[i["item_id"]] = None if i["blind"] else i["value"]
-        def make_pool(profiles, onpage, feasible=None):
-            """How the items of a group of this queue sit among their siblings (T-100), or None when there are too few of them. `feasible` = per item, the shapes a planted value can take for it."""
-            if len(profiles) < MIN_POOL:
-                return None
-            shapes = [q[0] for q in profiles]
-            target = {c: Decimal(k) / len(shapes) for c, k in Counter(shapes).items()}
-            odds = dict(target)
-            for _ in range(60):                                          # an item cannot take every shape (a tie at its own end would be its own value; a spec limit or the grid can rule one out): the others must show it more often. Fit the odds so that, over all the items of the group, each shape comes up as often as it really occurs
-                got = {c: Decimal(0) for c in odds}
-                for n, s in enumerate(shapes):
-                    able = [c for c in odds if odds[c] > 0 and not (c == s and c[2] and (c[0] or c[1])) and (feasible is None or c in feasible[n])]
-                    total = sum(odds[c] for c in able)
-                    for c in able:
-                        got[c] += odds[c] / total / len(shapes)
-                odds = {c: (odds[c] * target[c] / got[c] if got[c] > 0 else odds[c]) for c in odds}
-            weighted = {c: Fraction(w) for c, w in odds.items()}
-            repeats = [on for q, on in zip(profiles, onpage) if q[0][2]]
-            return {"shapes": weighted, "odd": Fraction(sum(1 for q in profiles if q[1]), len(profiles)), "mimic": [(q[0], q[6], q[7]) for q in profiles],          # mimic: each real item's shape, its distance from the median and from its nearest sibling
-                    "page": Fraction(sum(repeats), len(repeats)) if repeats else Fraction(1, 2),          # page: how often a repeated value is one the page shows for another item of the group
-                    "outside": Counter((q[0], q[3]) for q in profiles), "reach": [q[4] for q in profiles if q[4] is not None]}          # outside: per shape, how often the value lies outside what /facts still shows; reach: how far real new end values lie
-        every_truth = defaultdict(set)                                   # every queue value of a group, blind or not: the mask hides them everywhere, so /facts no longer shows a sibling with such a value
-        for i in items:
-            if i["fact_id"] and i.get("family") and re.fullmatch(r"-?\d+(?:\.\d+)?", truth(i)):
-                every_truth[i["family"]].add(Decimal(truth(i)))
-        shown_truths = defaultdict(list)                                # the true values of the items the page shows, by group: a planted value that repeats one of these looks like the many repeats the page has
-        for i in items:
-            if i["fact_id"] and not i["blind"] and i.get("family") and re.fullmatch(r"-?\d+(?:\.\d+)?", truth(i)):
-                shown_truths[i["family"]].append((i["item_id"], Decimal(truth(i))))
-        profiled = [(i, q, any(k != i["item_id"] and d == Decimal(truth(i)) for k, d in shown_truths.get(i.get("family"), [])))
-                    for i, q in ((i, profile_of(truth(i), i.get("siblings", ()), every_truth.get(i.get("family"), ()))) for i in eligible) if q]       # the values that could be planted: a value written in its own label can never be, and a reader can see that
-
-        def pools_of(feasible):
-            """(one pool for the whole queue, one per group): a bot judges a value against its own group."""
-            keep = lambda f: [n for n, (i, _q, _o) in enumerate(profiled) if f is None or i.get("family") == f]
-            made = lambda f: make_pool([profiled[n][1] for n in keep(f)], [profiled[n][2] for n in keep(f)], None if feasible is None else [feasible[n] for n in keep(f)])
-            return made(None), {f: made(f) for f in {i.get("family") for i, _q, _o in profiled}}
-        everyone, pools = pools_of(None)
-        probe = random.Random(0)                                         # which shapes can each item take? (found by trying; the answer does not change while the queue stays the same)
-        feasible = []
-        for i, _q, _o in profiled:
-            key = (i["item_id"], tuple(i.get("siblings", ())), i.get("limit_text", ""), tuple(sorted(every_truth.get(i.get("family"), ()))))
-            if key not in self._feasible:
-                use = pools.get(i.get("family")) or everyone
-                page0 = [d for k, d in shown_truths.get(i.get("family"), []) if k != i["item_id"]]
-                self._feasible[key] = {c for c in (use["shapes"] if use else ()) if perturb(i["value"], probe, i.get("limit_text", ""), i.get("siblings", ()), use, page0, every_truth.get(i.get("family"), ()), c) is not None}
-            feasible.append(self._feasible[key])
-        everyone, pools = pools_of(feasible)
-        for p in rng.sample(eligible, len(eligible)):                    # the first CHALLENGES_PER_SESSION that have a plausible wrong value are used
-            if len(secret) >= CHALLENGES_PER_SESSION:
-                break
-            page = [d for k, d in shown_truths.get(p.get("family"), []) if k != p["item_id"]]
-            wrong = perturb(p["value"], rng, p.get("limit_text", ""), p.get("siblings", ()), pools.get(p.get("family")) or everyone, page, every_truth.get(p.get("family"), ()))
-            if wrong is not None:
-                shown[p["item_id"]] = wrong
-                secret[p["item_id"]] = secrets.token_hex(8)
+        # T-103: a wrong value is ALWAYS a real value of the fact store (same unit, the true value's decimals, never the true value): real digits, rounding and repeats, so nothing about how
+        # the number is written tells it from a real one. An item with no such value cannot be planted (another item is used). Which of them: the one whose rank on the page matches where real items sit.
+        real_of = {i["item_id"]: self._page_real(i) for i in eligible}
+        plantable = {i["item_id"] for i in eligible}
+        options = {p["item_id"]: _page_options(p, real_of[p["item_id"]], items, shown, (), plantable) for p in eligible if real_of[p["item_id"]]}          # per item: its real values with their looks on the page as it is before any planting
+        key = hashlib.sha256(repr(sorted((i["item_id"], i["value"], str(i.get("truth")), i["blind"], i["unit"], tuple(real_of.get(i["item_id"], ()))) for i in items)).encode("utf-8")).hexdigest()
+        if key not in self._theta:                                       # the odds depend on the queue only, so they are found once for it (not for every session)
+            judged = [o for o in options.values() if o is not None]
+            models = {}                                                  # the looks of the real items, once per page group (unit)
+            for p in eligible:
+                if options.get(p["item_id"]) is not None:
+                    models.setdefault(p["unit"], options[p["item_id"]][1])
+            target = [Decimal(0)] * len(PAGE_FEATURE_NAMES)
+            rows = [look for looks in models.values() for look in looks]
+            if rows:
+                target = [Decimal(sum(1 for look in rows if look[f])) / len(rows) for f in range(len(target))]
+            self._theta[key] = _page_fit([look for o in judged for _c, look in o[0]], target) if rows and judged else None
+        theta = self._theta[key]
+        free = [p for p in eligible if real_of[p["item_id"]] and options.get(p["item_id"]) is None]          # items on a page group too small to judge: a reader can tell nothing, so any real value does
+        pool = [(p, c, look) for p in eligible if options.get(p["item_id"]) for c, look in options[p["item_id"]][0]]
+        while len(secret) < CHALLENGES_PER_SESSION and (pool or free):   # the first CHALLENGES_PER_SESSION items that have a real wrong value, drawn with the odds that give the real look rates
+            weights = [_page_weight(theta, look) for _p, _c, look in pool]
+            if free:                                                     # a free item weighs as much as an average judged one
+                weights += [(sum(weights, Decimal(0)) / len(pool) if pool else Decimal(1))] * len(free)
+            at = _draw_weighted([(n, None) for n in range(len(weights))], weights, rng)
+            if at < len(pool):
+                p, wrong, _look = pool[at]
+            else:
+                p = free[at - len(pool)]
+                wrong = rng.choice(real_of[p["item_id"]])
+            shown[p["item_id"]] = wrong
+            secret[p["item_id"]] = secrets.token_hex(8)
+            pool = [x for x in pool if x[0] is not p]
+            free = [x for x in free if x is not p]
+        for _pass in range(PAGE_PASSES):                                 # T-101: pick each planted value again among the values the page really shows (the other planted ones are part of it now)
+            for p in [i for i in items if i["item_id"] in secret]:
+                again = _page_pick(p, real_of[p["item_id"]], items, shown, rng, set(secret), plantable, theta)
+                if again is not None:
+                    shown[p["item_id"]] = again
         changed = True
         while changed:                                                   # no item stays blind if its value can be read from anything shown (T-098); the value it then shows is the chip's own
             changed = False
@@ -750,6 +847,102 @@ class ReviewStore:
                 if i["blind"] and loose_numbers(truth(i)) & seen:
                     i["blind"], shown[i["item_id"]], changed = False, i["value"], True
         return items, shown, secret
+
+    @staticmethod
+    def _page_grid(p, rng):
+        """T-101: planted-value candidates spread over the range the item's own group of results covers (a little past each end), on the grid those results use, with the true value's decimals, sign and
+        digit count, inside its limit. Where the group is too small to give a range, the BAND_PERCENT band around the true value. T-102: each point also on a grid of 5 units (real values very often end in 0 or 5)."""
+        try:
+            v = Decimal(str(p["value"]).strip())
+            limit = SF.parse_limit(p.get("limit_text", ""))
+        except (InvalidOperation, ValueError):
+            return []
+        if not v.is_finite() or v.as_tuple().exponent > 0:
+            return []
+        unit = Decimal(1).scaleb(v.as_tuple().exponent)
+        sibs = []
+        for t in p.get("siblings", ()):
+            try:
+                sibs.append(Decimal(str(t).strip()).quantize(unit, rounding=ROUND_HALF_UP))
+            except InvalidOperation:
+                continue
+        sibs = sorted(sibs)
+        if len(sibs) >= MIN_SIBLINGS and sibs[0] != sibs[-1]:
+            gaps = sorted(b - a for a, b in zip(sibs, sibs[1:]) if b > a)
+            reach = gaps[len(gaps) // 2]
+            lo, hi = sibs[0] - reach, sibs[-1] + reach
+            lattice = 0
+            for x in sibs:
+                lattice = math.gcd(lattice, int((x - sibs[0]) / unit))
+            lattice = max(lattice, 1)
+            base = sibs[0]
+        else:
+            width = abs(v) * BAND_PERCENT / 100
+            lo, hi, lattice, base = v - width, v + width, 1, v
+        if limit is not None:
+            lo = max(lo, limit[0]) if limit[0] is not None else lo
+            hi = min(hi, limit[1]) if limit[1] is not None else hi
+        top = int((hi - lo) / unit)
+        out = []
+        for _ in range(PAGE_GRID * 3):
+            if top < 1 or len(out) >= PAGE_GRID:
+                break
+            c = (lo + rng.randint(0, top) * unit)
+            c = base + ((c - base) / unit / lattice).to_integral_value(rounding=ROUND_HALF_UP) * lattice * unit
+            text = format(c, "f")
+            if c != v and lo <= c <= hi and c.is_signed() == v.is_signed() and text.count(".") == str(p["value"]).count("."):
+                out.append(text)
+            c5 = (c / (5 * unit)).to_integral_value(rounding=ROUND_HALF_UP) * 5 * unit
+            text5 = format(c5, "f")
+            if c5 != v and lo <= c5 <= hi and c5.is_signed() == v.is_signed() and text5.count(".") == str(p["value"]).count("."):
+                out.append(text5)
+        return out
+
+    @staticmethod
+    def _page_real(p):
+        """T-102: planted-value candidates taken from REAL values of the fact store with the same unit, rounded half-up to the true value's decimals (so their digits, rounding and repeats are the ones
+        real values have), the nearest to the true value first (PAGE_REAL of them). Same sign, never the true value, inside its limit."""
+        try:
+            v = Decimal(str(p["value"]).strip())
+            limit = SF.parse_limit(p.get("limit_text", ""))
+        except (InvalidOperation, ValueError):
+            return []
+        if not v.is_finite() or v.as_tuple().exponent > 0:
+            return []
+        unit, found = Decimal(1).scaleb(v.as_tuple().exponent), set()
+        for t in p.get("unit_values", ()):
+            try:
+                c = Decimal(str(t).strip()).quantize(unit, rounding=ROUND_HALF_UP)
+            except InvalidOperation:
+                continue
+            if c.is_finite() and c != v and c.is_signed() == v.is_signed() and (limit is None or ((limit[0] is None or c >= limit[0]) and (limit[1] is None or c <= limit[1]))):
+                found.add(c)
+        ordered = sorted(found)
+        if len(ordered) > PAGE_REAL:                                       # too many: an even spread over the whole range (every rank on the page stays possible)
+            ordered = [ordered[k * len(ordered) // PAGE_REAL] for k in range(PAGE_REAL)]
+        return [format(c, "f") for c in ordered]
+
+    @staticmethod
+    def _page_repeats(p, items, shown):
+        """T-101: planted-value candidates that repeat a value the page shows for another item with the same unit (as many real items do). Same decimals, sign and digits as the true value; inside its limit."""
+        try:
+            v = Decimal(str(p["value"]).strip())
+            limit = SF.parse_limit(p.get("limit_text", ""))
+        except (InvalidOperation, ValueError):
+            return []
+        if not v.is_finite() or v.as_tuple().exponent > 0:
+            return []
+        unit, out = Decimal(1).scaleb(v.as_tuple().exponent), []
+        for i in items:
+            t = shown.get(i["item_id"])
+            if i is p or i["blind"] or i["unit"] != p["unit"] or not re.fullmatch(r"-?\d+(?:\.\d+)?", str(t or "")):
+                continue
+            c = Decimal(t)
+            text = format(c.quantize(unit, rounding=ROUND_HALF_UP), "f")                   # 0.050 is 0.05 at two decimals: the same number, written with the true value's decimals
+            if (Decimal(text) == c and Decimal(text) != v and c.is_signed() == v.is_signed()
+                    and (limit is None or ((limit[0] is None or c >= limit[0]) and (limit[1] is None or c <= limit[1])))):
+                out.append(text)
+        return out
 
     def start(self, run_id, user_id, items, seed=None, assignment=None, prior=None):
         """New session over `items` (build_queue output). At most ONE session stays open per user and run: an older open one is closed WITHOUT a score and can never be asked for one
@@ -777,24 +970,20 @@ class ReviewStore:
                                    "tries": att["tries"], "finished": False, "replaced": False, "scored": False, "assignment": assignment}
         return sid
 
-    def hold_queue(self, run_id, items):
-        """T-100: hide the values of a run's queue from the moment it is built, for everyone, until a finished review covers it (an assignment hides them the same way, with its traps)."""
+    def hold_queue(self, run_id, items, final=True):
+        """T-100: hide the values of a run's queue from the moment it is built, for everyone, until a finished review covers it (an assignment hides them the same way, with its traps).
+        T-102: final=False = a stop-gap (the real queue could not be built, so every snapshot fact is held): it is built again on the next request."""
         with self._lock:
-            self._queued[run_id] = {"run_id": run_id, "user_id": None, "items": items, "shown": {i["item_id"]: i["value"] for i in items}, "challenges": {}}
+            self._queued[run_id] = {"run_id": run_id, "user_id": None, "items": items, "shown": {i["item_id"]: i["value"] for i in items}, "challenges": {}, "final": final}
 
     def queue_known(self, run_id):
-        return run_id in self._queued or run_id in self._unbuildable
-
-    def skip_queue(self, run_id):
-        with self._lock:
-            self._unbuildable.add(run_id)
+        return run_id in self._queued and self._queued[run_id].get("final", True)
 
     def release_queues(self, still_uncovered):
-        """Forget the queue of every run that a finished review covers now."""
+        """Forget the queue of every run that a finished review covers now (or that was retired)."""
         with self._lock:
             for r in [r for r in self._queued if r not in still_uncovered]:
                 del self._queued[r]
-            self._unbuildable &= set(still_uncovered)
 
     def hold_assignment(self, assignment, run_id, user_id, items, seed=None):
         """T-099: from the moment a review is assigned, its queue values are hidden on every route. The store keeps the plan (the same one the session will use) so the middleware knows
@@ -935,7 +1124,7 @@ class ReviewStore:
             for s in sessions:
                 for i in s["items"]:
                     ids |= {k for k in (i["item_id"], i["fact_id"], i.get("ref")) if k}
-                    for v in (i["value"], i.get("truth"), s["shown"].get(i["item_id"])):
+                    for v in (i["value"], i.get("truth")):                                    # T-101: fixed when the queue is built: a planted (shown) value never joins the set, or hiding a normal fact with that value would point at the trap
                         if v not in (None, "") and str(v).strip():
                             values.add(str(v).strip())
                     t = str(i.get("truth") or i["value"] or "").strip()
@@ -1024,6 +1213,15 @@ def assign(conn, key, run_id, user_id, table=core.DEFAULT_TABLE, actor="admin"):
     return aid
 
 
+def retire(conn, key, run_id, table=core.DEFAULT_TABLE, actor="admin"):
+    """T-101: log one REVIEW_RETIRED row: the run is given up (no review of it is wanted), so the values it shares with other runs no longer wait for it. An open assignment on it still hides its values until it is finished."""
+    if not _ID.match(run_id or ""):
+        raise ReviewError(400, "BAD_ID", "run id may only have letters, digits . _ -")
+    if not any(r[3] == "RENDER" and (_body(r) or {}).get("run_id") == run_id for r in core.fetch_rows(conn, table)):
+        raise ReviewError(404, "NO_SUCH_RUN", f"run {run_id} has no RENDER row in the ledger: there is nothing to retire")
+    core.append(conn, key, actor, ledger_run.REVIEW_RETIRED, {"run_id": run_id}, table)
+
+
 def report(rows, run_id=None, user_id=None):
     """The finished reviews with their counts (admin only): one dict per REVIEW_CHALLENGE_RESULT row, oldest first."""
     out = []
@@ -1036,12 +1234,14 @@ def report(rows, run_id=None, user_id=None):
 
 
 def main(argv=None, conn=None, key=None, table=core.DEFAULT_TABLE, out=print):
-    """The admin command line: `assign --run R --user U` (logs REVIEW_ASSIGNED) and `report [--run R] [--user U]` (the counts of finished reviews). A test passes its own connection, key and table."""
+    """The admin command line: `assign --run R --user U` (logs REVIEW_ASSIGNED), `retire --run R` (logs REVIEW_RETIRED) and `report [--run R] [--user U]` (the counts of finished reviews). A test passes its own connection, key and table."""
     ap = argparse.ArgumentParser(prog="python -m ectd_engine.api.review", description="review assignments (admin)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     a = sub.add_parser("assign", help="assign one review of a run to a user")
     a.add_argument("--run", required=True)
     a.add_argument("--user", required=True)
+    t = sub.add_parser("retire", help="retire a run: its values no longer wait for a review of it")
+    t.add_argument("--run", required=True)
     r = sub.add_parser("report", help="counts of the finished reviews")
     r.add_argument("--run")
     r.add_argument("--user")
@@ -1053,6 +1253,9 @@ def main(argv=None, conn=None, key=None, table=core.DEFAULT_TABLE, out=print):
     try:
         if args.cmd == "assign":
             out(f"assigned: {assign(conn, key or core.load_key(), args.run, args.user, table)}")
+        elif args.cmd == "retire":
+            retire(conn, key or core.load_key(), args.run, table)
+            out(f"retired: {args.run}")
         else:
             for row in report(core.fetch_rows(conn, table), args.run, args.user):
                 out("  ".join(f"{k}={v}" for k, v in row.items()))

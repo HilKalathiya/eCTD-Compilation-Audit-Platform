@@ -3,7 +3,7 @@ import hashlib
 import json
 import unittest
 
-from ectd_engine.api import section_doc
+from ectd_engine.api import review, section_doc
 from tests.test_api import ApiBase
 from tests.test_api_dossier import DossierBase, find
 
@@ -35,6 +35,11 @@ class SectionBase(ApiBase):
         (self.render / "placements.jsonl").write_text("".join(json.dumps(p) + "\n" for p in PLACEMENTS), encoding="utf-8")
         self.snap.write_text(json.dumps(facts), encoding="utf-8")
         self.settings.current_facts = lambda: facts
+        if self.retire_run and not getattr(self, "_retired", False):          # T-103: these tests are about chip states, not hiding: the run is given up for review so its flagged chips show their values
+            review.retire(self.conn, self.key, self.run_id, self.table)
+            self._retired = True
+
+    retire_run = True
 
     def doc(self):
         r = self.client.get(f"/sections/{self.run_id}/doc")
@@ -176,6 +181,20 @@ def parts(*items):
 
 GOOD = [{"id": "b0", "type": "heading", "parts": parts("Quality overall summary")},
         {"id": "b1", "type": "paragraph", "parts": parts("The proposed shelf life is ", (F1,), " when stored at ", (F2,), " to ", (F3,), ".")}]
+
+
+class UnretiredRunHidesFlaggedChips(SectionBase):
+    """T-103: the same flagged chips DO lose their value while the run is not retired and no review passed (T-100 hiding); this shows the retire in SectionBase.put is what changes it."""
+    retire_run = False
+
+    def test_flagged_chip_value_is_hidden_without_retire_and_shown_with_it(self):
+        self.put(HTML.replace("when stored at", "when stored at 12.5 or"))
+        loose = [c for c in chips(self.doc()) if c["fact_id"] is None]
+        self.assertEqual([c["value"] for c in loose], [None])                              # not retired, no passing review: hidden
+        self.assertEqual([c["state"] for c in loose], ["UNTRACED"])
+        review.retire(self.conn, self.key, self.run_id, self.table)
+        loose = [c for c in chips(self.doc()) if c["fact_id"] is None]
+        self.assertEqual([c["value"] for c in loose], ["12.5"])                            # retired: the value comes back
 
 
 class DraftText(SectionBase):

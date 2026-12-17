@@ -1,8 +1,11 @@
 """Tests for T-095: the review queue lists only items that need a human, ranked by an integer risk; blind entry hides the value; hidden challenge items catch a reviewer who just copies; nothing leaks which items are challenges."""
 import json
 import logging
+import os
 import random
 import re
+import string
+import tempfile
 import unittest
 from decimal import Decimal
 from unittest import mock
@@ -15,7 +18,8 @@ from ectd_engine.api import evidence, review, section_doc
 from ectd_engine.api.app import create_app
 from ectd_engine.ledger import core
 from ectd_engine.summary import crosscheck as X
-from tests.test_api_evidence import EveryChipOpens, EvidenceBase, FID_A, FID_B, FID_D, FID_H, FID_L
+from tests import test_api_evidence as evidence_tests          # (as a module: a test class imported by name is collected again here and runs twice)
+from tests.test_api_evidence import EvidenceBase, FID_A, FID_B, FID_D, FID_H, FID_L
 
 D36, D24 = "D36", "D24"
 REVIEW_CHIPS = [(FID_B, "36"), (D36, "96.00"), (D24, "91.00"), (FID_L, "80")]          # four chips in the HUMAN REVIEW block: not blind (risk 60), each opens a value or limit cell
@@ -25,11 +29,24 @@ def span(fid, text):
     return f'<span class="n" data-src="{fid}">{text}</span>'
 
 
+def letters_only_mkdtemp(suffix=None, prefix=None, dir=None):
+    """A temp folder whose name has no digit (T-104): a path shown in an error answer must never look like a number to the route walk."""
+    base = dir or tempfile.gettempdir()
+    while True:
+        path = os.path.join(base, (prefix or "t_") + "".join(random.SystemRandom().choice(string.ascii_lowercase) for _ in range(10)) + (suffix or ""))
+        try:
+            os.mkdir(path)
+            return path
+        except FileExistsError:
+            continue
+
+
 class ReviewBase(EvidenceBase):
     """The evidence test data (a real stability CSV row per fact) plus a run document built from it."""
 
     def setUp(self):
-        super().setUp()
+        with mock.patch.object(tempfile, "mkdtemp", letters_only_mkdtemp):          # T-104: the run folder's name holds no digit
+            super().setUp()
         self.store = review.ReviewStore()
         self.settings.review_store = self.store
         self.seed_n = 0
@@ -588,7 +605,7 @@ class Masking(ReviewBase):
         during = self.doc_values()
         self.assertEqual({f: during[f] for f in (FID_A, FID_B, D36, D24, FID_L)}, {f: None for f in (FID_A, FID_B, D36, D24, FID_L)})
         self.assertNotIn("98.6", self.client.get(f"/sections/{self.run_id}/doc").text)                         # the number printed in the document is gone from the answer too
-        self.run_bot("accept_all", sess)
+        self.run_bot("evidence", sess)                                                                        # T-103: only a finished PASS brings the values back (T-102), so the bot must catch the traps
         self.assertEqual(self.doc_values()[FID_B], "36")                                                     # finished: the values are back
 
     def test_facts_show_no_value_for_a_queue_item_while_the_session_is_open(self):
@@ -680,6 +697,7 @@ class SiblingChallenges(unittest.TestCase):
     """T-097: a planted value is chosen from the item's own sibling distribution (same attribute, same decimals), inside the sibling range, never the true value."""
 
     SIBS = ["91.00", "93.50", "96.00", "94.00", "92.00", "95.00"]
+    BIGGEST_GAP = Decimal("1.50")                                                                  # the largest step between neighbours in SIBS (92.00 to 93.50): a new end value lies no further past the end than that
 
     def test_the_wrong_value_has_the_structure_of_the_true_one_and_is_never_the_true_value(self):
         """T-099: a true value inside its group gets a planted value inside it; a true lowest (highest) value gets a planted value at the lowest (highest) end too."""
@@ -687,21 +705,21 @@ class SiblingChallenges(unittest.TestCase):
             inside = review.perturb("93.00", random.Random(n), "", self.SIBS)
             self.assertTrue(Decimal("91.00") < Decimal(inside) < Decimal("96.00") and inside != "93.00", inside)
             top = review.perturb("97.00", random.Random(n), "", self.SIBS)                 # above every sibling: a new top
-            self.assertTrue(Decimal(top) >= Decimal("96.00") and top != "97.00", top)
+            self.assertTrue(Decimal("96.00") <= Decimal(top) <= Decimal("96.00") + self.BIGGEST_GAP and top != "97.00", top)          # T-101: and not further past the end than the group's biggest gap
             low = review.perturb("90.00", random.Random(n), "", self.SIBS)                 # below every sibling: a new bottom
-            self.assertTrue(Decimal(low) <= Decimal("91.00") and low != "90.00", low)
+            self.assertTrue(Decimal("91.00") - self.BIGGEST_GAP <= Decimal(low) <= Decimal("91.00") and low != "90.00", low)
             for text in (inside, top, low):
                 self.assertEqual(len(text.split(".")[1]), 2)                                # same decimals
 
     def test_a_tie_at_the_top_is_replaced_by_a_value_at_the_top(self):
         for n in range(100):
             wrong = review.perturb("96.00", random.Random(n), "", self.SIBS)               # 96.00 is also a sibling: the group's highest value
-            self.assertTrue(Decimal(wrong) > Decimal("96.00"), wrong)
+            self.assertTrue(Decimal("96.00") < Decimal(wrong) <= Decimal("96.00") + self.BIGGEST_GAP, wrong)
 
     def test_siblings_with_other_decimals_still_give_the_group_but_the_planted_value_keeps_the_true_decimals(self):
         for n in range(50):
             wrong = review.perturb("96.00", random.Random(n), "", ["91.0", "95", "93"])      # 96 is above all three: the planted value is a new top too
-            self.assertTrue(Decimal(wrong) > Decimal("95") and len(wrong.split(".")[1]) == 2, wrong)
+            self.assertTrue(Decimal("95") < Decimal(wrong) <= Decimal("95") + 2 and len(wrong.split(".")[1]) == 2, wrong)          # T-101: the biggest gap of 91, 93, 95 is 2
 
     def test_too_few_siblings_or_only_the_same_value_leave_the_ten_percent_band(self):
         for sibs in (["96.00"], [], ["abc"], ["91.00", "92.00"], ["96.00", "96.00", "96.00"]):                 # fewer than review.MIN_SIBLINGS is not a distribution
@@ -786,7 +804,7 @@ class RouteWalk(ReviewBase):
         every, secret = set(), set()
         for s in self.store._sessions.values():
             for i in s["items"]:
-                texts = {str(v) for v in (i["value"], i.get("truth"), s["shown"].get(i["item_id"])) if v}
+                texts = {str(v) for v in (i["value"], i.get("truth")) if v}          # T-101: the set is fixed when the queue is built: a planted (shown) value is not in it
                 every |= {Decimal(t) for t in texts}
                 if i["blind"] or i["item_id"] in s["challenges"]:
                     secret.add(Decimal(str(i.get("truth") or i["value"])))
@@ -796,6 +814,7 @@ class RouteWalk(ReviewBase):
         known = {self.run_id, sess["session_id"], sess["session_ref"], "alice", "bob"} | {i["ref"] for i in sess["items"]}
         known |= set(json.loads(self.snap.read_text(encoding="utf-8")))
         known |= {i["item_id"] for s in self.store._sessions.values() for i in s["items"]}
+        known |= {str(self.tmp), self.tmp.as_posix(), str(self.tmp).replace("\\", "\\\\")}          # T-104: the run folder's path is cut out before the search (it is not a value)
         return known
 
     def urls_of(self, route, sid, facts):
@@ -904,6 +923,28 @@ class RouteWalk(ReviewBase):
         self.assertGreater(calls, 30)                                    # every fact id fills every fact route (with and without a run id), every run id and file id its routes
         self.assertEqual(leaks, [])
 
+    def test_a_run_folder_path_in_an_error_answer_is_never_a_false_leak_200_folders(self):
+        """T-104: the old flake. A fresh folder name, shown in an answer in every form a path takes, must hold no hidden number: 200 folders, 0 false leaks (the helper's names and the path strip)."""
+        sess = {"session_id": "none", "session_ref": "S-none", "items": []}
+        false_leaks = 0
+        for _ in range(200):
+            folder = letters_only_mkdtemp(prefix="api_t_")
+            try:
+                self.assertFalse(re.search(r"\d", os.path.basename(folder)), folder)
+                self.tmp = type(self.tmp)(folder)                                   # known_strings reads self.tmp
+                known = self.known_strings(sess)
+                for form in (folder, folder.replace("\\", "/"), folder.replace("\\", "\\\\"), f"[Errno 2] No such file: '{folder}\\run1\\draft\\graph_snapshot.json'"):
+                    false_leaks += bool(self.numbers_of(form, known) & self.ASSIGNED)
+            finally:
+                os.rmdir(folder)
+        self.assertEqual(false_leaks, 0)
+
+    def test_the_folder_test_can_fail_a_digit_in_the_name_is_found_when_the_path_is_not_cut_out(self):
+        """Independence check: a folder named with a hidden number (36) is read as a leak by the finder, and only the path strip (known_strings) hides it."""
+        path = f"{self.tmp.parent}\\api_t_x36y\\run1"
+        self.assertTrue(self.numbers_of(path, {"alice"}) & self.ASSIGNED)
+        self.assertFalse(self.numbers_of(path, {path}) & self.ASSIGNED)
+
     def test_every_planted_form_is_masked_and_a_route_added_later_is_walked(self):
         app = self.planted_app()
         routes, calls, leaks = self.walk(app, TestClient(app, raise_server_exceptions=False))
@@ -933,7 +974,8 @@ class RouteWalk(ReviewBase):
         self.assertEqual(leaks, [])
         self.assertGreater(calls, 30)
         self.tearDown_assignments()
-        with mock.patch.object(review.ReviewStore, "hold_assignment", lambda *a, **k: None):
+        with mock.patch.object(review.ReviewStore, "hold_assignment", lambda *a, **k: None), mock.patch.object(review.ReviewStore, "hold_queue", lambda *a, **k: None):          # T-103: hiding starts when the queue is built, so both holds go
+            self.settings.review_store = review.ReviewStore()                                    # and the first walk's holds are forgotten (the old store kept them)
             app = self.planted_app()
             _r, _c, leaks = self.walk(app, TestClient(app, raise_server_exceptions=False), session=False)
         self.assertTrue(leaks, "the walk did not notice that an assignment hides nothing")
@@ -992,7 +1034,7 @@ class RealRunBlind(unittest.TestCase):
     """T-097: the blind path on the real latest run. The clean run has an empty queue, so items are forced: two facts fail their highlight check (risk 80, blind), the other plain-number facts are marked extrapolated (risk 50)."""
 
     def test_forced_items_of_the_real_run_follow_the_blind_rules(self):
-        render = EveryChipOpens().latest_run()
+        render = evidence_tests.EveryChipOpens().latest_run()
         snapshot = json.loads((render.parent / "graph_snapshot.json").read_text(encoding="utf-8"))
         doc = section_doc.build_doc(render, snapshot, snapshot)
         chips = {c["fact_id"] for b in doc["blocks"] for c in b["content"] if c["type"] == "chip" and c["fact_id"]}

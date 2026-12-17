@@ -534,6 +534,31 @@ def create_app(settings=None):
         _evs, _rdir, doc, snapshot, _cur = run_doc(run_id)
         return review.build_queue(doc["blocks"], snapshot, review_check(snapshot))
 
+    class NoSnapshot(Exception):
+        """The run has no graph snapshot: it has no value to show."""
+
+    def hold_items_for(run_id):
+        """T-102: what to hide for a run no finished PASS covers. Normally its review queue (an empty queue is fine: nothing to review, the page works). If the rendered HTML is gone but the
+        snapshot is there, /facts and /sources still show values, so every fact of the snapshot is held (as a plain item with no traps). No snapshot = NoSnapshot. Any other error propagates (503)."""
+        try:
+            return queue_for(run_id), True
+        except HTTPException as e:
+            if e.status_code != 404:
+                raise
+        try:
+            snapshot = fact_rows(run_id)
+        except HTTPException as e:
+            if e.status_code == 404:
+                raise NoSnapshot(run_id)
+            raise
+        out = []
+        for fid, row in sorted(snapshot.items()):
+            g = X._graph_fact(snapshot, fid) if isinstance(row, dict) else None
+            if g is not None and g[0] not in (None, ""):
+                out.append({"item_id": fid, "fact_id": fid, "kind": "fact", "label": "", "unit": str(row.get("unit") or ""), "value": g[0], "truth": g[0], "siblings": [], "family": "",
+                            "reasons": [], "risk": 0, "blind": False, "location": review.location_of(row), "limit_text": ""})
+        return out, False                                                     # not final: built again on the next request (the HTML may come back)
+
     def seed_for(user_id, items):
         """T-099: the seed of a user's planted values = the user and the fact set (not the run id): a new run of the same facts shows the same traps."""
         fact_set = review.fact_set_hash(items)
@@ -553,7 +578,11 @@ def create_app(settings=None):
         except Exception:                                                     # T-100: fail closed. If the ledger cannot be read nothing is known about what must be hidden, so nothing is served
             log.warning("review assignments could not be read from the ledger")
             return "the ledger cannot be read, so it is not known which values must be hidden: nothing is served until it can"
-        opened = review.open_assignments(rows)
+        try:
+            opened = review.open_assignments(rows)
+        except Exception:                                                     # T-102: a ledger row open_assignments cannot read = 503, never a 500 (and nothing is served: it is not known what must be hidden)
+            log.warning("review assignments could not be worked out from the ledger rows", exc_info=True)
+            return "the review assignments cannot be worked out from the ledger, so it is not known which values must be hidden: nothing is served until it can"
         store.release_assignments({a["assignment"] for a in opened})
         for a in opened:
             if store.held(a["assignment"]):
@@ -565,18 +594,22 @@ def create_app(settings=None):
                 log.warning("a review is assigned but its queue could not be built")
                 return "a review is assigned but its queue cannot be built, so its values cannot be hidden: nothing is served until it can"
         # T-100: a run's queue values are hidden from the moment the queue is built (not only from an assignment) until a finished review covers the run
-        covered = {(review._body(r) or {}).get("run_id") for r in rows if r[3] == ledger_run.REVIEW_CHALLENGE_RESULT}
+        covered = {(review._body(r) or {}).get("run_id") for r in rows if r[3] == ledger_run.REVIEW_CHALLENGE_RESULT and (review._body(r) or {}).get("result") == "PASS"}          # T-102: only a PASS covers a run; after a FAIL the values stay hidden
         runs = list(dict.fromkeys((review._body(r) or {}).get("run_id") for r in rows if r[3] == "RENDER"))
-        uncovered = {r for r in runs if r and r not in covered}
+        retired = {(review._body(r) or {}).get("run_id") for r in rows if r[3] == ledger_run.REVIEW_RETIRED}          # T-101: a retired run needs no finished review
+        uncovered = {r for r in runs if r and r not in covered and r not in retired}
         store.release_queues(uncovered)
         for run_id in sorted(uncovered):
             if store.queue_known(run_id):
                 continue
             try:
-                store.hold_queue(run_id, queue_for(run_id))
-            except Exception:                                                 # a run with no document or no readable facts has no queue we can find; it is looked at again after a restart
-                log.warning("the queue of run %s could not be built (nothing assigned to it)", run_id)
-                store.skip_queue(run_id)
+                held, final = hold_items_for(run_id)
+                store.hold_queue(run_id, held, final)
+            except NoSnapshot:                                                # T-102: no graph snapshot = no value is served on any route for this run, so there is nothing to hide; not remembered, looked at again next request
+                continue
+            except Exception:                                                 # T-101: fail closed, and never remember the failure: the next request builds the queue again; until it works nothing is served
+                log.warning("the queue of run %s could not be built", run_id, exc_info=True)
+                return "the review queue of a run cannot be built, so its values cannot be hidden: nothing is served until it can (retire the run to stop this)"
         return None
 
     def review_log(run_id, user_id, event_type, sid, payload):
@@ -598,7 +631,11 @@ def create_app(settings=None):
         try:
             check_login(conn, key(), req.user_id, req.password, "review start", run_id)      # T-096: an unregistered user or a wrong password = 401, lock-out as for /sign
             rows = core.fetch_rows(conn, cfg.table)
-            mine = [a for a in review.open_assignments(rows) if a["run_id"] == run_id and a["user_id"] == req.user_id]
+            try:
+                mine = [a for a in review.open_assignments(rows) if a["run_id"] == run_id and a["user_id"] == req.user_id]
+            except Exception:                                                 # T-102: an unreadable ledger row = 503, never a 500
+                log.warning("review assignments could not be worked out from the ledger rows", exc_info=True)
+                raise HTTPException(503, "the review assignments cannot be worked out from the ledger: try again later")
         finally:
             conn.close()
         if not mine:                                                          # T-099: a review needs an assignment; a finished one is used up and a retry needs a new one
