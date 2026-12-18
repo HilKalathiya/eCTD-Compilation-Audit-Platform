@@ -43,7 +43,8 @@ Every value is a string (or null), never a float; ledger counts that are ints st
 | `HIGHLIGHT_CHECK_FAILED` | the T-093 highlight check of a chip's fact fails, or its source cannot be shown (fail closed) |
 | `REVIEW_OPEN` | the review queue (T-095) is not empty and no finished review of the run has the result `PASS` (a `FAIL` never covers it) |
 | `RUN_RETIRED` | a `REVIEW_RETIRED` row names the run |
-| `DRAFT_NEWER_THAN_DOCX` | a saved draft (`drafts/<run_id>/edit_<n>/draft_text.json`) was written after the RENDER row's time |
+| `DRAFT_NEWER_THAN_DOCX` | (T-107) a `DRAFT_SAVED` ledger row of the run comes AFTER the RENDER row in the chain. Ledger order decides, never a file time: a draft restored with an old modified time is still caught. The newest such draft's file must still have the sha256 in its row, else `CHECKS_UNREADABLE` |
+| `DRAFT_NOT_IN_LEDGER` | (T-107) a draft folder `drafts/<run_id>/edit_<n>` exists that no `DRAFT_SAVED` row names (saved before T-107, or the ledger write failed): its place in time is unknown, so it blocks (fail closed) |
 | `CHECKS_UNREADABLE` | the section document, the newest draft or the queue can not be read or built: the checks are not known, so the run is not signed |
 | `NO_RENDER` | the run has no RENDER event |
 

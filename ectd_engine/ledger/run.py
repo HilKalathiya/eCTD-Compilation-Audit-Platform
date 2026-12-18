@@ -26,7 +26,8 @@ RENDER_MISMATCH = "RENDER_MISMATCH"
 GRAPH_MISMATCH = "GRAPH_MISMATCH"               # T-088: graph_snapshot.json is missing or no longer has the hash written at run time
 SIGN_FAILED = "SIGN_FAILED"                     # T-088: ledger event types for a refused password
 SIGN_LOCKED = "SIGN_LOCKED"
-SIGN_BLOCKED = "SIGN_BLOCKED"                   # T-106: /sign refused because a check is red (payload: run_id, user_id, meaning, reasons = list of reason codes)
+DRAFT_SAVED = "DRAFT_SAVED"                     # T-107: an edited draft was saved (payload: run_id, draft_path, draft_sha256 of draft_text.txt, blocks_sha256 of draft_text.json); its place in the chain, not a file time, says if it is newer than the RENDER
+SIGN_BLOCKED = "SIGN_BLOCKED"                  # T-106: /sign refused because a check is red (payload: run_id, user_id, meaning, reasons = list of reason codes)
 EXPORT = "EXPORT"                               # T-106: the signed export package was written (payload: run_id, export_path, manifest_sha256, signature_seq, signature_entry_hash)
 REVIEW_ACCEPT, REVIEW_REJECT, REVIEW_BLIND, REVIEW_CHALLENGE_RESULT = "REVIEW_ACCEPT", "REVIEW_REJECT", "REVIEW_BLIND", "REVIEW_CHALLENGE_RESULT"     # T-095: the review queue's events (they carry a run_id but are not steps of the run)
 REVIEW_SESSION_START = "REVIEW_SESSION_START"       # T-096: a signed-in reviewer opened a session; every REVIEW_* row carries the session's public reference as `session_id`
@@ -262,7 +263,7 @@ def verify_run(conn, key, run_id, table=core.DEFAULT_TABLE, anchors_dir=None, pr
             return bad(ends[0][0], RUN_EVENT_MISSING, f"run {run_id} has no {name} event")
     order = []
     for _, kind, _ in events:
-        if kind not in ("HUMAN_ACTION", "SIGNATURE", SIGN_FAILED, SIGN_LOCKED, SIGN_BLOCKED, EXPORT) + REVIEW_EVENTS and (not order or order[-1] != kind or kind != "WRITER_CALL"):
+        if kind not in ("HUMAN_ACTION", "SIGNATURE", SIGN_FAILED, SIGN_LOCKED, SIGN_BLOCKED, EXPORT, DRAFT_SAVED) + REVIEW_EVENTS and (not order or order[-1] != kind or kind != "WRITER_CALL"):
             order.append(kind)
     traces = [e for e in events if e[1] == "TRACE"]
     if len(traces) > 1 or (traces and order[-2:-1] != ["TRACE"]):    # at most one TRACE, right before RUN_END

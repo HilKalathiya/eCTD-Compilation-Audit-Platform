@@ -359,6 +359,21 @@ def create_app(settings=None):
         raw = await read_capped(request)
         return await run_in_threadpool(handle_draft_text, run_id, raw)
 
+    def draft_saved_row(run_id, saved):
+        """T-107: every saved draft is a DRAFT_SAVED ledger row (sha256 of the text and of the blocks file). If the row cannot be written the answer is 500 and the sign gate blocks on the folder that has no row."""
+        folder = Path(cfg.root) / saved
+        try:
+            body = {"run_id": run_id, "draft_path": saved, "draft_sha256": hashlib.sha256((folder / "draft_text.txt").read_bytes()).hexdigest(),
+                    "blocks_sha256": hashlib.sha256((folder / "draft_text.json").read_bytes()).hexdigest()}
+            conn = cfg.connect()
+            try:
+                core.append(conn, key(), "api", ledger_run.DRAFT_SAVED, body, cfg.table)
+            finally:
+                conn.close()
+        except Exception:
+            log.warning("draft %s of run %s was saved but its ledger row could not be written", saved, run_id, exc_info=True)
+            raise HTTPException(500, "the draft was saved but could not be written to the ledger; it cannot be signed until it has a ledger row")
+
     def handle_draft_text(run_id, raw):
         too_deep = HTTPException(400, "the body is nested too deeply")      # T-092: a deeply nested body is a 400, never a 500
         try:
@@ -386,6 +401,8 @@ def create_app(settings=None):
         blocks = [{"id": b.id, "type": b.type, "parts": [p.model_dump(exclude_none=True) for p in b.parts]} for b in req.blocks]
         verdict = section_doc.check_draft(section_doc.chip_ids(doc["blocks"]), blocks)
         saved = None if req.dry_run else section_doc.save_draft(cfg.root, run_id, blocks, verdict)
+        if saved:
+            draft_saved_row(run_id, saved)
         return {"run_id": run_id, "dry_run": req.dry_run, "verdict": verdict["verdict"], "problems": verdict["problems"], "untraced": verdict["untraced"],
                 "chip_removed": verdict["chip_removed"], "removed": verdict["removed"], "saved_folder": saved,
                 "chips": section_doc.draft_chips(blocks, snapshot, current, section_doc.review_ids(doc["blocks"]), trace), "note": NOT_LOCAL_NOTE}
@@ -765,10 +782,18 @@ def create_app(settings=None):
             add(signoff.CHECKS_UNREADABLE, "the section document of this run cannot be built, so its checks cannot be worked out")
             return out
         states = signoff.chip_counts(doc["blocks"])
-        newest = signoff.newest_draft(cfg.root, run_id)
-        if newest is not None and signoff.newer_than(newest, render_ev[1]):
+        saved = signoff.draft_rows(rows, run_id)                             # T-107: drafts are ledger rows; "newer" is chain order, not a file time
+        loose = signoff.unledgered_drafts(cfg.root, run_id, saved)
+        if loose:
+            add(signoff.DRAFT_NOT_IN_LEDGER, f"{len(loose)} saved draft folder(s) have no DRAFT_SAVED ledger row ({', '.join(loose)}): their place in time is unknown")
+        newer = [r for r in saved if r[0] > render_ev[0]]
+        if newer:
             add(signoff.DRAFT_NEWER, "a draft was saved after the docx was rendered: the docx is not the newest text")
             try:                                                             # the chips of that draft count too (this is where DRAFT_UNCHECKED comes from)
+                nrow = signoff._body(newer[-1])
+                newest = Path(cfg.root) / nrow["draft_path"] / "draft_text.json"
+                if hashlib.sha256(newest.read_bytes()).hexdigest() != nrow["blocks_sha256"]:
+                    raise ValueError("the draft file differs from the sha256 in its ledger row")
                 blocks = json.loads(newest.read_text(encoding="utf-8"))["blocks"]
                 for c in section_doc.draft_chips(blocks, snapshot, current, section_doc.review_ids(doc["blocks"]), section_doc.read_trace(rdir)):
                     states[c["state"]] += 1
@@ -857,7 +882,10 @@ def create_app(settings=None):
                 codes = [b["code"] for b in blockers]
                 if signoff.RUN_VERIFY_FAILED not in codes:                   # a run that does not verify gets no new row (T-088: nothing is appended for a failed run); every other refusal is logged
                     core.append(conn, k, "api", ledger_run.SIGN_BLOCKED, {"run_id": req.run_id, "user_id": uid, "meaning": req.meaning, "reasons": codes}, cfg.table)
-                log.info("sign refused: %s (user %s, run %s)", ", ".join(codes), uid, req.run_id)
+                if signoff.RUN_VERIFY_FAILED in codes:                       # T-107: no ledger row is possible, so the API log is the only record of this refusal
+                    log.warning("sign refused, NO ledger row (the run does not verify): %s (user %s, run %s); %s", ", ".join(codes), uid, req.run_id, " | ".join(b["message"] for b in blockers))
+                else:
+                    log.info("sign refused: %s (user %s, run %s)", ", ".join(codes), uid, req.run_id)
                 raise HTTPException(409, detail={"code": "SIGN_BLOCKED", "message": f"not signed: {len(blockers)} reason(s): {', '.join(codes)}", "reasons": blockers})
             data = (Path(cfg.root) / render["docx_path"]).read_bytes()
             if hashlib.sha256(data).hexdigest() != req.record_sha256:        # the bytes that will be exported are the bytes that were signed

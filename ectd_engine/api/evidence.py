@@ -171,6 +171,27 @@ def resolve_stat(fact_id, rows):
     return (min if which == "min" else max)(grp, key=lambda r: Decimal(r["value_text"])), "value"
 
 
+def norm_label(text):
+    """A condition / attribute label for comparing: no spaces, no degree sign, lower case. Equal after this = the same label (never a substring test)."""
+    return re.sub(r"\s+", "", str(text or "").replace("\u00b0", "")).lower()
+
+
+def check_labels(header, cells, fact):
+    """(PASS | CHECK_FAILED, reason): the condition and attribute cells of the CSV row must name the fact's own condition and attribute (T-107).
+    A column the file does not have, or a label the fact does not store, is not compared; a cell that differs after norm_label is CHECK_FAILED."""
+    fact = fact if isinstance(fact, dict) else {}
+    if fact.get("family") == "spec":                                  # a specification limit: its row is the spec file's own (its condition is a spec label, its attribute is named in the spec's style, "Dissolution (15 min)"); the limit check covers it
+        return PASS, ""
+    for column, code in (("condition", CONDITION), ("attribute", ATTRIBUTE)):
+        want = str(fact.get(column) or "")
+        if column in header and want.strip():
+            i = header.index(column)
+            cell = cells[i] if i < len(cells) else ""
+            if norm_label(cell) != norm_label(want):
+                return CHECK_FAILED, f"{code}: the row's {column} cell says {cell.strip()!r}, the fact's {column} is {want.strip()!r}"
+    return PASS, ""
+
+
 def describe(fact_id, row, files, pdfs, lookup, column=None, expected=None):
     """The source of one fact as a dict of strings. `files` = {csv name: Path} (the allowlist), `pdfs` = {id: (path, expected sha)}, `lookup(fact_id)` = a fact row or None.
     `column` = the column to highlight when the caller knows it (a STAT fact); else 'limit' for a limit read from the limit column, else 'value'.
@@ -207,6 +228,10 @@ def describe(fact_id, row, files, pdfs, lookup, column=None, expected=None):
         cell = cells[header.index(highlight)] if header.index(highlight) < len(cells) else ""
         want = row.get("value_text") if expected is None else expected
         verdict, why = check_highlight(highlight, cell, str(want if want is not None else ""), fact_id, row)
+        if verdict == PASS and highlight in ("value", "limit"):      # T-107: the number may match and still be the number of another condition or test
+            verdict, why = check_labels(header, cells, row)
+            if verdict == PASS:
+                why = "the cell says the fact's value"
         equal = (verdict == PASS) if highlight in ("value", "limit") else None
         return {**base, "kind": "csv_row", "row": str(n), "header": list(header), "cells": [c for c in cells], "highlight": highlight,
                 "highlight_index": str(header.index(highlight)), "cell_text": cell, "derived_from": derived_from,

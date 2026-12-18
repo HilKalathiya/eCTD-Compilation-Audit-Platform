@@ -127,6 +127,33 @@ class CsvSource(EvidenceBase):
         self.assertEqual(self.check_of(FID_D)[1]["highlight"], "condition")
         self.assertEqual(self.check_of(FID_B)[0], "PASS")
 
+    def test_t107_the_condition_and_attribute_cells_must_name_the_facts_own_labels(self):
+        own = {"condition": "25C/60%RH", "attribute": "assay"}
+        self.write_snapshot(**{FID_A: own})
+        self.assertEqual(self.check_of(FID_A)[0], "PASS")                                   # the same file passes with the right labels
+        self.write_snapshot(**{FID_A: {"condition": "30C/65%RH", "attribute": "assay"}})   # planted: the number is right, the storage condition is not
+        got = self.check_of(FID_A)
+        self.assertEqual((got[0], got[1]["check_reason"][:9]), ("CHECK_FAILED", "CONDITION"))
+        self.assertEqual(got[1]["cell_equals_fact"], "false")
+        self.write_snapshot(**{FID_A: {"condition": "25C/60%RH", "attribute": "impurity"}})   # planted: right number, another test
+        got = self.check_of(FID_A)
+        self.assertEqual((got[0], got[1]["check_reason"][:9]), ("CHECK_FAILED", "ATTRIBUTE"))
+        self.write_snapshot(**{FID_A: own})
+        self.assertEqual(self.check_of(FID_A)[0], "PASS")                                   # and back to clean on the very same file
+
+    def test_t107_spaces_case_and_the_degree_sign_do_not_matter_but_a_substring_does_not_pass(self):
+        own = {"condition": "25C/60%RH", "attribute": "assay"}
+        self.edit_row(2, "25C/60%RH,36,assay", "25 \u00b0C/60% RH,36,Assay")
+        self.write_snapshot(**{FID_A: own})
+        self.assertEqual(self.check_of(FID_A)[0], "PASS")
+        for cell in ("125C/60%RH", "25C/60%RH extra", "5C/60%RH", "25C/60%"):            # the fact's label is inside the cell, or the cell inside the fact's: never equal
+            self.src.write_text(HEAD + "".join(ROWS), encoding="utf-8", newline="\n")
+            self.edit_row(2, "25C/60%RH,36,assay", f"{cell},36,assay")
+            self.write_snapshot(**{FID_A: own})
+            self.assertEqual(self.check_of(FID_A)[0], "CHECK_FAILED", cell)
+        self.assertEqual(evidence.check_labels(["condition", "attribute"], ["25C", "assay"], {"condition": "25C/60%RH", "attribute": "assay"})[0], "CHECK_FAILED")
+        self.assertEqual(evidence.check_labels(["value"], ["1"], {"condition": "25C/60%RH"})[0], "PASS")          # a column the file does not have is not compared
+
     def test_t093_condition_cell_parse_can_fail(self):
         """The cell parser itself: whole-cell match, yields exactly the chip's end of the range."""
         c = evidence.check_highlight

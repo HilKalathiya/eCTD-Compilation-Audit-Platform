@@ -308,6 +308,64 @@ class Blocked(SignBase):
         self.save_draft(rid)
         self.assert_refused(rid, ["DRAFT_NEWER_THAN_DOCX"])
 
+    def draft_folder(self, rid):
+        rows = self.rows_of("DRAFT_SAVED", rid)
+        return self.tmp / json.loads(rows[-1][4])["draft_path"]
+
+    def test_t107_a_saved_draft_is_a_ledger_row_with_its_sha256_and_a_dry_run_is_not(self):
+        rid = self.make_run()
+        doc = self.client.get(f"/sections/{rid}/doc").json()
+        blocks = [{"id": b["id"], "type": b["type"], "parts": [{"t": "text", "text": c["text"]} if c["type"] == "text" else {"t": "chip", "fact_id": c["fact_id"]} for c in b["content"]]} for b in doc["blocks"]]
+        self.assertEqual(self.client.post(f"/sections/{rid}/draft-text", json={"blocks": blocks, "dry_run": True}).status_code, 200)
+        self.assertEqual(self.rows_of("DRAFT_SAVED", rid), [])
+        self.save_draft(rid)
+        rows = self.rows_of("DRAFT_SAVED", rid)
+        self.assertEqual(len(rows), 1)
+        body = json.loads(rows[0][4])
+        folder = self.tmp / body["draft_path"]
+        self.assertEqual(body["draft_sha256"], hashlib.sha256((folder / "draft_text.txt").read_bytes()).hexdigest())
+        self.assertEqual(body["blocks_sha256"], hashlib.sha256((folder / "draft_text.json").read_bytes()).hexdigest())
+        self.assertEqual(self.rows_of("SIGNATURE", rid), [])
+        self.assertTrue(core.verify(self.conn, self.key, self.table, self.anchors).ok)       # the chain stays clean with the new row in it
+
+    def test_t107_a_draft_restored_with_an_old_modified_time_is_still_caught(self):
+        rid = self.make_run()
+        self.save_draft(rid)
+        folder = self.draft_folder(rid)
+        for p in (folder / "draft_text.json", folder / "draft_text.txt", folder):
+            os.utime(p, (946684800, 946684800))                                              # 2000-01-01: far older than the render
+        self.assert_refused(rid, ["DRAFT_NEWER_THAN_DOCX"])
+
+    def test_t107_a_draft_folder_with_no_ledger_row_blocks(self):
+        rid = self.make_run()
+        loose = self.tmp / "drafts" / rid / "edit_7"
+        loose.mkdir(parents=True)
+        (loose / "draft_text.json").write_text("{}", encoding="utf-8")
+        self.assert_refused(rid, ["DRAFT_NOT_IN_LEDGER"])
+        loose.joinpath("draft_text.json").unlink()
+        loose.rmdir()
+        self.assertTrue(self.blockers_of(rid)["can_sign"])                                    # the same run is clean again when the loose folder is gone
+
+    def test_t107_a_draft_file_changed_after_its_row_is_not_trusted(self):
+        rid = self.make_run()
+        self.save_draft(rid)
+        p = self.draft_folder(rid) / "draft_text.json"
+        p.write_text(p.read_text(encoding="utf-8") + " ", encoding="utf-8", newline="\n")
+        self.cover(rid)
+        self.assert_refused(rid, ["DRAFT_NEWER_THAN_DOCX", "CHECKS_UNREADABLE"])
+
+    def test_t107_a_refusal_for_a_run_that_does_not_verify_writes_no_row_but_is_logged(self):
+        rid = self.make_run(status="FAILED")
+        with self.assertLogs("ectd_engine.api", level="WARNING") as cm:
+            r = self.sign_run(rid)
+        self.assertEqual(r.status_code, 409, r.text)
+        self.assertEqual(self.rows_of("SIGN_BLOCKED", rid), [])
+        text = "\n".join(cm.output)
+        self.assertIn("NO ledger row", text)
+        self.assertIn("RUN_VERIFY_FAILED", text)
+        self.assertIn(rid, text)
+        self.assertNotIn(self.PW_ALICE, text)
+
     def test_two_problems_are_both_listed(self):
         rid = self.make_run(html=page("<p>The assay was {chip} % and 12.5 percent of label claim.</p>", shown="98.4"), cross=[("html", "98.4", FID, "FAIL")])
         self.cover(rid)
@@ -434,6 +492,76 @@ class VerifyExport(SignBase):
         self.assertIn(X.NO_MANIFEST, self.cli(folder)[1])
         (folder / "manifest.json").write_bytes(good)
         self.assertEqual(self.cli(folder)[0], 0)                                             # put back exactly: clean again (the check can pass as well as fail)
+
+    def direct_export(self, rid, folder_run=None, row_path=None, row_sig=0):
+        """An export built by hand from clean ledger rows (two real SIGNATURE rows, then one EXPORT row), so only the thing a test bends is wrong; the chain stays valid."""
+        docx = self.docx_of[rid].read_bytes()
+        led = R.RunLedger(self.conn, self.key, run_id=rid, table=self.table, anchors_dir=self.anchors, base=self.tmp)
+        sigs = [led.signature("alice", "Alice", "approve", sha(docx)), led.signature("alice", "Alice", "approve", sha(docx))]
+        manifest = X.build_manifest(rid, sigs[0], {"M23.docx": docx})
+        folder, msha = X.write_export(self.tmp / "direct", folder_run or rid, {"M23.docx": docx}, manifest)
+        led.export("alice", row_path or f"export/{rid}", msha, sigs[row_sig])
+        return folder
+
+    def test_t107_a_clean_hand_built_export_passes(self):
+        rid = self.make_run()
+        code, out = self.cli(self.direct_export(rid))
+        self.assertEqual(code, 0, out)
+
+    def test_t107_a_package_filed_under_another_runs_folder_name(self):
+        rid = self.make_run()
+        folder = self.direct_export(rid, folder_run="run-other")
+        code, out = self.cli(folder)
+        self.assertEqual(code, 1, out)
+        self.assertIn(X.RUN_MISMATCH, out)
+
+    def test_t107_a_real_export_copied_under_another_name(self):
+        import shutil
+        _rid, folder = self.signed_export()
+        copy = folder.parent / "run-someone-else"
+        shutil.copytree(folder, copy)
+        self.assertEqual(self.cli(folder)[0], 0)
+        code, out = self.cli(copy)
+        self.assertEqual(code, 1, out)
+        self.assertIn(X.RUN_MISMATCH, out)
+
+    def test_t107_the_export_row_names_another_folder(self):
+        rid = self.make_run()
+        code, out = self.cli(self.direct_export(rid, row_path="export/run-other"))
+        self.assertEqual(code, 1, out)
+        self.assertIn(X.RUN_MISMATCH, out)
+
+    def test_t107_the_export_row_and_the_manifest_name_different_signature_rows(self):
+        rid = self.make_run()
+        code, out = self.cli(self.direct_export(rid, row_sig=1))                              # the manifest names the first SIGNATURE row, the EXPORT row the second
+        self.assertEqual(code, 1, out)
+        self.assertIn(X.SIGNATURE_MISMATCH, out)
+
+    def test_t107_the_manifest_names_a_row_that_is_not_a_signature(self):
+        rid = self.make_run()
+        docx = self.docx_of[rid].read_bytes()
+        led = R.RunLedger(self.conn, self.key, run_id=rid, table=self.table, anchors_dir=self.anchors, base=self.tmp)
+        sig = led.signature("alice", "Alice", "approve", sha(docx))
+        wrong = list(self.rows_of("RENDER", rid)[0])
+        manifest = X.build_manifest(rid, sig, {"M23.docx": docx})
+        manifest["ledger"] = {"signature_seq": wrong[0], "signature_entry_hash": wrong[6]}   # points at the RENDER row
+        folder, msha = X.write_export(self.tmp / "direct", rid, {"M23.docx": docx}, manifest)
+        led.export("alice", f"export/{rid}", msha, wrong)
+        code, out = self.cli(folder)
+        self.assertEqual(code, 1, out)
+        self.assertIn(X.SIGNATURE_MISMATCH, out)
+
+    def test_t107_when_several_things_are_wrong_the_first_check_is_reported(self):
+        import shutil
+        _rid, folder = self.signed_export()
+        copy = folder.parent / "run-someone-else"
+        shutil.copytree(folder, copy)
+        (copy / "M23.docx").write_bytes(b"changed")                                          # wrong folder name AND a changed file: the file check comes first
+        self.assertIn(X.FILE_CHANGED, self.cli(copy)[1])
+        (copy / "M23.docx").write_bytes((folder / "M23.docx").read_bytes())
+        p = copy / "manifest.json"
+        p.write_text(p.read_text(encoding="ascii").replace('"signer_id": "alice"', '"signer_id": "bob"'), encoding="ascii", newline="\n")   # wrong folder name AND an edited manifest
+        self.assertIn(X.RUN_MISMATCH, self.cli(copy)[1])                                    # the run binding comes before the manifest hash
 
     def test_a_manifest_that_points_outside_its_folder_is_refused(self):
         _rid, folder = self.signed_export()

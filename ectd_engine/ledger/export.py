@@ -18,7 +18,10 @@ EXTRA_FILE = "EXPORT_EXTRA_FILE"
 ROW_MISSING = "EXPORT_ROW_MISSING"
 MANIFEST_CHANGED = "EXPORT_MANIFEST_CHANGED"
 SIGNATURE_MISMATCH = "EXPORT_SIGNATURE_MISMATCH"
-ALL_REASONS = (NO_MANIFEST, MANIFEST_BAD, FILE_MISSING, FILE_CHANGED, EXTRA_FILE, ROW_MISSING, MANIFEST_CHANGED, SIGNATURE_MISMATCH)
+RUN_MISMATCH = "EXPORT_RUN_MISMATCH"      # T-107: folder name, EXPORT row (run_id, export_path) and manifest run_id do not all name the same run
+# Order in which verify_export looks (the first that fails is the one reported): NO_MANIFEST, MANIFEST_BAD, chain/anchors (core reasons), FILE_MISSING, FILE_CHANGED, EXTRA_FILE,
+# ROW_MISSING, RUN_MISMATCH (folder name), MANIFEST_CHANGED, RUN_MISMATCH (row's export_path), SIGNATURE_MISMATCH.
+ALL_REASONS = (NO_MANIFEST, MANIFEST_BAD, FILE_MISSING, FILE_CHANGED, EXTRA_FILE, ROW_MISSING, RUN_MISMATCH, MANIFEST_CHANGED, SIGNATURE_MISMATCH)
 
 
 def sha_bytes(data):
@@ -100,11 +103,15 @@ def verify_export(conn, key, folder, table=core.DEFAULT_TABLE, anchors_dir=None)
     mine = [r for r in rows if r[3] == ledger_run.EXPORT and (_body(r) or {}).get("run_id") == run_id]
     if not mine:
         return bad(ROW_MISSING, f"the ledger has no EXPORT row for run {run_id}")
+    if folder.name != run_id:                                   # T-107: a package filed under another run's folder name
+        return bad(RUN_MISMATCH, f"the folder is named {folder.name!r} but the manifest says run {run_id!r}", mine[-1][0])
     hit = [r for r in mine if (_body(r) or {}).get("manifest_sha256") == sha_bytes(raw)]
     if not hit:
         return bad(MANIFEST_CHANGED, f"{MANIFEST} is not the file the EXPORT row of run {run_id} names (edited, or replaced)", mine[-1][0])
     row = hit[-1]
     body = _body(row)
+    if body.get("export_path") != f"export/{run_id}":           # T-107: the row must say this run's folder too
+        return bad(RUN_MISMATCH, f"the EXPORT row says {body.get('export_path')!r}, not export/{run_id}", row[0])
     if body.get("signature_seq") != wanted[4] or body.get("signature_entry_hash") != wanted[5]:
         return bad(SIGNATURE_MISMATCH, "the EXPORT row and the manifest name different SIGNATURE rows", row[0])
     sig = next((r for r in rows if r[0] == wanted[4]), None)
