@@ -80,13 +80,13 @@ The API allows cross-origin calls (CORS) only from `http://127.0.0.1:5173` and `
 **T-101 (review queue page):** the page changed nothing. If a run's queue cannot be built the server answers 503 on every request until it can (the page shows that message). `retire --run R` ends the wait for a run nobody will review (see docs/API.md).
 
 ### Known limits (traps vs bots, T-101)
-**T-104 status: measured, not gated.** How real the planted values look to a bot that sees only the page is a known, written-down limit, not a pass/fail test. The numbers below are the T-104 run (300 seeds, 900 planted values per mix, wrong values always real store values of the same unit). The one real gate left is the planted bad generator: traps drawn only inside the range, or all ending in the digit 3, must be caught by at least one bot (measured: +34.1 points for the fake-digit generator on the 1-in-6 mix), so the measurement itself can fail. Run: `python -m pytest tests/test_api_review_t101.py -s -k "PageGroup"`.
+**T-105 status: measured; one gate, on the trap-maker.** How real the planted values look to a bot that sees only the page is a known, written-down limit, not a pass/fail test. Both tables below come from one fresh run (T-105: 300 seeds, 900 planted values per mix, wrong values always real store values of the same unit). The one gate is the planted bad generator. It is plugged into the code the app really calls (`ReviewStore._plan` with `_page_real` replaced by the bad generator; the real `_page_pick`, the page matching, stays on; the test checks each was called). Rule: the worst bot's gap on the bad traps must be at least 10 points above its gap on the real traps of the same 120 seeds. Measured on the 1-in-6 mix: real traps +21.2 (last digit not 0 or 5); traps from inside the range +52.3 (not at the edge), a difference of +31.2; traps with a fake last digit 3 +78.3 (last digit not 0 or 5), a difference of +57.2. Calls per gate run: `_plan` 120, `_page_real` 2040, `_page_pick` 1800. A third test uses the real generator as the "bad" one: its difference is +0.0 and the gate goes red, so the gate can fail. (Before T-105 the gate replaced a function the app does not call, so it passed whatever the traps were.) Run: `python -m pytest tests/test_api_review_t101.py -s -k "PageGroup"`.
 
 **(T-103 text, kept for the reason:) the gate was STILL NOT met (the table below is the T-103 run: every wrong value is a real fact-store value of the same unit, drawn with odds fitted to the real items' look rates).** Why it cannot be met on this data: the run's fact store holds only about 19 values with a `%` unit, so an item has about 14 real candidates; of the 211 (item, value) pairs only 7% lie at an end of their page group while real items sit at an end 57% of the time, and only 33% end in 0 or 5 against 64% for real items. The fit hits its limit (e**14) and cannot reach those rates, so "not at the edge" and "last digit not 0 or 5" stay 19 to 21 points over. A bigger fact store, or a card that allows another source of real values, is the way out. The table below is that run; the older T-102 table is replaced.
 
-**(T-102 text, kept for the setup:)** Real run's document, all 30 chips forced into the queue, 300 seeds, 900 planted values, on two mixes: the 1-in-6 mix (about 1 fact in 6 has a failing source check, 7% blind) and the app's own mix (the check `app.review_check` runs: 0% blind on this run). A **page-only** bot sees only the values the page shows for the other items with the same unit. **Gated**: catch rate must be at most the normal flag rate + 5 points, for the bot and for its opposite (the table shows the bot; its opposite has the same gap with the sign changed). Rows marked FAIL are above the bar; the gated test is red until the traps fix them.
+**(T-102 text, kept for the setup:)** Real run's document, all 30 chips forced into the queue, 300 seeds, 900 planted values, on two mixes: the 1-in-6 mix (about 1 fact in 6 has a failing source check, 7% blind) and the app's own mix (the check `app.review_check` runs: 0% blind on this run). A **page-only** bot sees only the values the page shows for the other items with the same unit. **Measured** (T-104 on): the catch rate is compared with the normal flag rate, for the bot and for its opposite (the table shows the bot; its opposite has the same gap with the sign changed). A gap above 5 points is a known limit; no test is red for it.
 
-| Page-only bot (measured, T-104) | 1-in-6 mix: catches / flags / gap | App mix: catches / flags / gap |
+| Page-only bot (measured, T-105 run) | 1-in-6 mix: catches / flags / gap | App mix: catches / flags / gap |
 |---|---|---|
 | not at the edge | 48.6% / 28.1% / +20.4 | 54.0% / 35.1% / +18.9 |
 | repeats a shown value | 48.6% / 56.7% / -8.1 | 49.2% / 51.3% / -2.1 |
@@ -103,21 +103,21 @@ The API allows cross-origin calls (CORS) only from `http://127.0.0.1:5173` and `
 
 What was tried (so the next card does not repeat it): candidates from real values of the same unit, strict priority scoring, whole-look matching (worse: +17 to +24), real values only (worse: planted values repeat too often and never fall in the biggest gap). T-103: real values only again, now with exact-look matching (worse, +41: only the items at an end can match) and with odds fitted per look feature (the table above: best of the real-only tries, still 6 bots over the bar per mix, and 10 older tests whose fixtures have no real values of their own now plant nothing). The T-102 table (5 bots over) was a little better. The shown table is the best measured state. The cause is that real normal values end in 0 or 5 about 75% of the time and are rarely close to a neighbour; a made-up value near the true one is not.
 
-**Measured only, no gate** (these bots use what only the server knows; each is a real way to tell a trap, and the numbers are the honest state):
+**Measured only, no gate** (these bots use what only the server knows; each is a real way to tell a trap, and the numbers are the honest state; 1-in-6 mix, same T-105 run):
 
 | Bot | Catches planted | Flags normal | Difference |
 |---|---|---|---|
-| family grouping: odd decimals + 3xMAD | 47.2% | 30.5% | +16.8 |
-| family grouping: nearest the median | 6.1% | 0.0% | +6.1 |
-| family grouping: never repeats / always repeats | 57.0% / 43.0% | 30.8% / 69.2% | +26.3 / -26.3 |
-| family grouping: nearest sibling too close / too far | 9.8% / 20.1% | 0.0% / 24.4% | +9.8 / -4.3 |
-| family grouping: unseen last digit | 6.3% | 0.0% | +6.3 |
-| family grouping: low/high at the edge / not at the edge | 68.5% / 31.5% | 74.9% / 25.1% | -6.4 / +6.4 |
-| `/facts` history: outside what `/facts` still shows | 80.3% | 87.2% | -6.9 |
-| logistic, trained on half the items (way 1 / way 2) | 69.0% / 34.7% | 62.6% / 24.9% | +6.4 / +9.8 |
+| family grouping: odd decimals + 3xMAD | 23.4% | 26.0% | -2.6 |
+| family grouping: nearest the median | 19.1% | 0.0% | +19.1 |
+| family grouping: never repeats / always repeats | 0.0% / 100.0% | 29.0% / 71.0% | -29.0 / +29.0 |
+| family grouping: nearest sibling too close / too far | 0.0% / 0.0% | 0.0% / 21.7% | +0.0 / -21.7 |
+| family grouping: unseen last digit | 0.0% | 0.0% | +0.0 |
+| family grouping: low/high at the edge / not at the edge | 51.9% / 48.1% | 76.7% / 23.3% | -24.8 / +24.8 |
+| `/facts` history: outside what `/facts` still shows | 70.0% | 89.0% | -19.0 |
+| logistic, trained on half the items (way 1 / way 2) | 17.5% / 23.7% | 70.6% / 58.2% | -53.0 / -34.4 |
 | item id (the value the item showed most often over earlier sessions) | 100.0% | 0.0% | +100.0 |
 
-What this means (T-102: only partly true; five page-only bots above are still over the bar on one or both mixes, see the table): the traps look like real items to the simple page-only bots (edge, repeats, median, digits, gap) but not yet to the last-digit, closeness and spread bots. Someone who knows which results belong to the same attribute (the server's grouping) or who has seen the same user's earlier sessions (the traps are fixed per user, so this needs another user's session) can still tell traps apart; the last row is that attack in its simplest form. Planted-error check: with the matching switched off and traps always drawn inside the range, the most telling page-only bot is +56.4 points, so the gate can fail. Printed by `python -m pytest tests/test_api_review_t101.py -s -k PageGroup`.
+What this means (T-102 text: only partly true; several page-only bots above show a gap of more than 5 points on one or both mixes; these are measured, see the table): the traps look like real items to the simple page-only bots (edge, repeats, median, digits, gap) but not yet to the last-digit, closeness and spread bots. Someone who knows which results belong to the same attribute (the server's grouping) or who has seen the same user's earlier sessions (the traps are fixed per user, so this needs another user's session) can still tell traps apart; the last row is that attack in its simplest form. Planted-error check (T-105): with a bad generator that always draws inside the range (the real page matching still on), the most telling page-only bot is +52.3 points against +21.2 on the real traps, so the gate can fail. Printed by `python -m pytest tests/test_api_review_t101.py -s -k PageGroup`.
 
 ## Limits, said plainly
 - No login on the read calls (localhost only), same as the rest of the API.

@@ -315,7 +315,7 @@ class OnlyAPassUnhides(ReviewBase):
 
 # ---------------------------------------------------------------------------------------------
 # Bots on the real run's forced queue, with the queue's normal blind mix (items at risk 80 or more show no value). 300 seeds. A PAGE-ONLY bot sees only what the review page shows: the values
-# shown for the other items with the same unit (a page group, as the page prints it). Those bots, and their opposites, are GATED. Bots that use what only the server knows are MEASURED.
+# shown for the other items with the same unit (a page group, as the page prints it). Those bots, and their opposites, are MEASURED (T-104); so are the bots that use what only the server knows. The only gate is the planted bad generator (T-105).
 # ---------------------------------------------------------------------------------------------
 
 def _median(xs):
@@ -491,41 +491,122 @@ class PageGroupDetectors(unittest.TestCase):
             for label, c, f in ((name, rc, rn), (f"opposite of '{name}'", 1 - rc, 1 - rn)):
                 print(f"[T-104] MEASURED {type(self).__name__} page-only bot '{label}': catches {100 * c:.1f}% of {planted_n} planted, flags {100 * f:.1f}% of {normal_n} normal; difference {100 * (c - f):+.1f} points")
 
-    def test_the_one_gate_a_planted_bad_generator_is_caught_by_at_least_one_bot(self):
-        """The one real gate (T-104): traps that are always a new value strictly inside the group's range are told apart by 'repeats a shown value' or 'not at the edge' (or an opposite), so the measurement itself can fail."""
-        def inside_only(v, sibs, bounds, unit, digits, rng, *more):
-            xs = sorted({d.quantize(unit) for d in sibs})
-            for _ in range(200):
-                c = rng.choice(xs) + rng.choice((1, -1)) * rng.randint(1, 9) * unit
-                if xs[0] < c < xs[-1] and c not in xs and c != v:
-                    return format(c, "f")
-            return None
-        with mock.patch.object(review, "_draw_like_siblings", inside_only), mock.patch.object(review, "_page_pick", lambda p, cands, *a, **k: cands[0]):          # (and no page matching: the first draw is kept)
-            bad = self.sessions(range(120))
-        worst = Decimal(0)
-        for bot in PAGE_BOTS.values():
-            caught, planted_n, flagged, normal_n = self.page_rates(bot, bad)
-            gap = Decimal(caught) / planted_n - Decimal(flagged) / normal_n
-            worst = max(worst, gap, -gap)
-        print(f"[T-101] planted error (traps always new and inside the range): the most telling page-only bot or opposite is {100 * worst:+.1f} points")
-        self.assertGreater(worst, POINTS)
+    # ---- the one real gate (T-105): a bad trap-maker plugged into the code the app really calls (ReviewStore._plan -> _page_real, _page_pick) ----
+    GATE_SEEDS = 120
+    GATE_POINTS = Decimal("0.10")                                   # the worst bot must tell the bad traps apart at least this much better than it tells the real ones
+    _gate_cache = {}                                                # class-level: name of the generator -> (sessions, call counts); each is built once
 
-    def test_the_one_gate_a_generator_with_fake_digits_is_caught_by_at_least_one_bot(self):
-        """The same gate with a second bad generator: every trap ends in the digit 3 (real values end in 0 or 5 most of the time), so 'last digit not 0 or 5' (or its opposite) must stand out."""
-        def fake_digit(v, sibs, bounds, unit, digits, rng, *more):
-            xs = sorted({d.quantize(unit) for d in sibs})
-            base = rng.choice(xs)
-            c = (base // (unit * 10)) * unit * 10 + 3 * unit
-            return format(c, "f") if c != v else None
-        with mock.patch.object(review, "_draw_like_siblings", fake_digit), mock.patch.object(review, "_page_pick", lambda p, cands, *a, **k: cands[0]):
-            bad = self.sessions(range(120))
-        worst = Decimal(0)
-        for bot in PAGE_BOTS.values():
-            caught, planted_n, flagged, normal_n = self.page_rates(bot, bad)
-            gap = Decimal(caught) / planted_n - Decimal(flagged) / normal_n
-            worst = max(worst, gap, -gap)
-        print(f"[T-104] planted error (every trap ends in the digit 3): the most telling page-only bot or opposite is {100 * worst:+.1f} points")
-        self.assertGreater(worst, POINTS)
+    @staticmethod
+    def _decimals(p):
+        """(true value, step of its decimals, the quantized real values of its unit): what a trap-maker may use. None when the item cannot be planted."""
+        try:
+            v = Decimal(str(p["value"]).strip())
+        except Exception:
+            return None
+        if not v.is_finite() or v.as_tuple().exponent > 0:
+            return None
+        unit = Decimal(1).scaleb(v.as_tuple().exponent)
+        real = set()
+        for t in p.get("unit_values", ()):
+            try:
+                c = Decimal(str(t).strip()).quantize(unit, rounding="ROUND_HALF_UP")
+            except Exception:
+                continue
+            if c.is_finite() and c.is_signed() == v.is_signed():
+                real.add(c)
+        return v, unit, real
+
+    @classmethod
+    def bad_inside_range(cls, p):
+        """BAD generator (a): new values (never one the page could repeat) strictly inside the range of the real values, on the true value's decimals."""
+        got = cls._decimals(p)
+        if got is None or len(got[2]) < 2:
+            return []
+        v, unit, real = got
+        lo, hi = min(real), max(real)
+        step = max(unit, ((hi - lo) / 200 / unit).to_integral_value() * unit)
+        out, c = [], lo + step
+        while c < hi and len(out) < 60:
+            if c not in real and c != v:
+                out.append(format(c, "f"))
+            c += step
+        return out
+
+    @classmethod
+    def bad_fake_digit(cls, p):
+        """BAD generator (b): the last digit is always 3 (real values end in 0 or 5 most of the time), built from real values' leading digits."""
+        got = cls._decimals(p)
+        if got is None or not got[2]:
+            return []
+        v, unit, real = got
+        out = []
+        for r in sorted(real):
+            c = (r // (unit * 10)) * unit * 10 + 3 * unit
+            if c != v and c.is_signed() == v.is_signed() and format(c, "f") not in out:
+                out.append(format(c, "f"))
+        return out
+
+    def run_with(self, name, make_candidates):
+        """Sessions of the GATE_SEEDS seeds with ReviewStore._plan really running, `_page_real` replaced by `make_candidates` (None = the real one) and the REAL `_page_pick` kept (only counted).
+        Returns (sessions, call counts of _plan, _page_real, _page_pick). Cached per name."""
+        if name in self._gate_cache:
+            return self._gate_cache[name]
+        calls, real_plan, real_page_real, real_pick = Counter(), review.ReviewStore._plan, review.ReviewStore._page_real, review._page_pick
+
+        def plan(store, items, seed):
+            calls["_plan"] += 1
+            return real_plan(store, items, seed)
+
+        def page_real(p):
+            calls["_page_real"] += 1
+            return real_page_real(p) if make_candidates is None else make_candidates(p)
+
+        def pick(p, cands, items, shown, rng, *a, **k):
+            calls["_page_pick"] += 1
+            return real_pick(p, cands, items, shown, rng, *a, **k)      # the REAL page matching stays on: only the generator of candidates is bad
+
+        saved = list(getattr(type(self), "blind_share", []))
+        with mock.patch.object(review.ReviewStore, "_plan", plan), mock.patch.object(review.ReviewStore, "_page_real", staticmethod(page_real)), mock.patch.object(review, "_page_pick", pick):
+            bad = self.sessions(range(self.GATE_SEEDS))
+        type(self).blind_share = saved
+        self._gate_cache[name] = (bad, calls)
+        return self._gate_cache[name]
+
+    def worst_gap(self, runs):
+        """(the largest |catch rate - flag rate| over every page-only bot and its opposite, the name of that bot)."""
+        worst, who = Decimal(-1), ""
+        for name, bot in PAGE_BOTS.items():
+            caught, planted_n, flagged, normal_n = self.page_rates(bot, runs)
+            gap = abs(Decimal(caught) / planted_n - Decimal(flagged) / normal_n)
+            if gap > worst:
+                worst, who = gap, name
+        return worst, who
+
+    def assert_bad_stands_out(self, name, make_candidates):
+        """The gate: worst-bot gap on the bad traps minus the worst-bot gap on the real traps of the SAME seeds must be at least GATE_POINTS, and the patches must really have run."""
+        bad, calls = self.run_with(name, make_candidates)
+        wb, who_bad = self.worst_gap(bad)
+        wr, who_real = self.worst_gap(self.runs[:self.GATE_SEEDS])
+        print(f"[T-105] GATE '{name}': worst bot on bad traps {100 * wb:+.1f} ('{who_bad}'), on real traps {100 * wr:+.1f} ('{who_real}'); difference {100 * (wb - wr):+.1f} points; calls {dict(calls)}")
+        for fn in ("_plan", "_page_real", "_page_pick"):
+            self.assertGreater(calls[fn], 0, f"the patch of {fn} was never called: the gate would test nothing")
+        self.assertGreaterEqual(wb - wr, self.GATE_POINTS)
+
+    def test_the_one_gate_traps_from_inside_the_range_stand_out_from_the_real_ones(self):
+        """T-105: traps always a new value inside the range of the real values; the code the app calls (_plan, _page_real, _page_pick) makes them. The worst bot must beat its score on the real traps by 10 points."""
+        self.assert_bad_stands_out("inside the range", self.bad_inside_range)
+
+    def test_the_one_gate_traps_with_a_fake_last_digit_stand_out_from_the_real_ones(self):
+        """T-105: every trap ends in the digit 3 (real values end in 0 or 5 most of the time); same gate."""
+        self.assert_bad_stands_out("fake last digit 3", self.bad_fake_digit)
+
+    def test_the_gate_itself_can_fail_a_bad_generator_that_is_the_real_one_goes_red(self):
+        """Independence check of the gate: if the 'bad' generator is the real code (same seeds, so the same traps), the gate must fail (difference 0 is under 10 points), while its patches were still called."""
+        _bad, calls = self.run_with("the real generator", None)
+        for fn in ("_plan", "_page_real", "_page_pick"):
+            self.assertGreater(calls[fn], 0, fn)
+        with self.assertRaises(AssertionError):
+            self.assert_bad_stands_out("the real generator", None)
 
     # ---- measured only: bots that use what the server knows (no gate) ----
     def fam_records(self):
@@ -574,7 +655,7 @@ class PageGroupDetectors(unittest.TestCase):
 
 
 class PageGroupDetectorsAppMix(PageGroupDetectors):
-    """The same gated page-only bots on the forced queue built with the app's OWN source check (the check app.review_check runs on every fact, so the blind mix is the one the app really makes)."""
+    """The same measured page-only bots on the forced queue built with the app's OWN source check (the check app.review_check runs on every fact, so the blind mix is the one the app really makes)."""
 
     @classmethod
     def check_for(cls, snapshot):
@@ -596,8 +677,9 @@ class PageGroupDetectorsAppMix(PageGroupDetectors):
             return evidence.describe(fid, row, files, pdfs, snapshot.get, column, stat[0] if stat else None).get("check")
         return check_of
 
-    test_the_one_gate_a_planted_bad_generator_is_caught_by_at_least_one_bot = None          # (run once, on the 1-in-6 mix above)
-    test_the_one_gate_a_generator_with_fake_digits_is_caught_by_at_least_one_bot = None
+    test_the_one_gate_traps_from_inside_the_range_stand_out_from_the_real_ones = None          # (the gate runs once, on the 1-in-6 mix above)
+    test_the_one_gate_traps_with_a_fake_last_digit_stand_out_from_the_real_ones = None
+    test_the_gate_itself_can_fail_a_bad_generator_that_is_the_real_one_goes_red = None
     test_measure_bots_that_use_server_knowledge = None
 
 

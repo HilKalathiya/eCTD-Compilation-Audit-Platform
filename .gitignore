@@ -9,3 +9,4 @@ __pycache__/
 .claude/settings.backup.json
 .cache/
 ectd_project_resume_brief.md
+drafts/

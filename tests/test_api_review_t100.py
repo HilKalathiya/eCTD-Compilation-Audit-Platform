@@ -321,8 +321,8 @@ class RealForcedQueueDetectors(unittest.TestCase):
         self.check("page-only never repeats", *self.rates(WHICH["page"], 3))
 
     def test_measure_only_rule_bots_and_facts_bot_that_use_the_servers_grouping_or_facts(self):
-        """MEASURE ONLY, not a gate: these bots know the server's own grouping of the facts, or what /facts still shows (see docs/UI.md 'Known limits'). The page-only gates are in
-        test_measure_page_only_never_repeats_bot_no_gate above and in tests/test_api_review_t101.py."""
+        """MEASURE ONLY, not a gate: these bots know the server's own grouping of the facts, or what /facts still shows (see docs/UI.md 'Known limits'). The page-only bots are measured
+        in test_measure_page_only_never_repeats_bot_no_gate above and in tests/test_api_review_t101.py; the one gate is the planted bad generator there."""
         outcomes = {name: self.check(name, *self.rates(bot, 2)) for name, bot in BOTS.items()}          # check() asserts every bot judged > 300 planted values
         outcomes["past a result shown in /facts"] = self.check("past a result shown in /facts", *self.rates(WHICH["facts"], 4))
         print(f"[T-102] MEASURE ONLY (not a gate): {[m for m in outcomes.values() if m]}")
