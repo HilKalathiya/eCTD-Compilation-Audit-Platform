@@ -7,6 +7,7 @@ import { fetchSectionDoc, postDraftText } from "./api";
 import { NodeSelection } from "@tiptap/pm/state";
 import { EvidencePanel } from "./EvidencePanel";
 import { BlockKind, FactChip, STATE_COLOR, UntracedMarks, untracedKey } from "./FactChip";
+import { SignPanel } from "./SignPanel";
 import type { ChipState, DocBlock, DraftBlock, DraftChip, DraftPart, DraftVerdict, PanelChip, SectionDoc } from "./types";
 
 const STATES: ChipState[] = ["VERIFIED", "MISMATCH", "UNTRACED", "STALE", "HUMAN_REVIEW", "DRAFT_UNCHECKED"];
@@ -284,6 +285,7 @@ function Workspace({ runId, doc, debounceMs = 350, onEditor }: Props & { doc: Se
             Save as new draft
           </button>
         </section>
+        <SignPanel runId={runId} />
       </aside>
       <article className="canvas" aria-label="Section canvas">
         <EditorContent editor={editor} />

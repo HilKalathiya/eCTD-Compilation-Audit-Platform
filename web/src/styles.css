@@ -92,5 +92,11 @@ ul ul { margin-left: 1.5rem; border-left: 2px solid var(--line); }
 .pdf-frame { position: relative; display: inline-block; max-width: 100%; }
 .pdf-box { position: absolute; border: 2px solid #d62828; background: rgba(214, 40, 40, 0.15); pointer-events: none; }
 
+.sign-panel { margin-top: 1rem; border-top: 1px solid var(--line); padding-top: 0.5rem; }
+.sign-reasons { padding-left: 1.1rem; color: var(--red); }
+.sign-reasons code { margin-right: 0.3rem; padding: 0.05rem 0.3rem; background: #fbeaea; border-radius: 4px; }
+.sign-form { display: grid; gap: 0.4rem; margin-top: 0.5rem; }
+.sign-panel button:disabled { cursor: not-allowed; }
+
 .note { margin-top: 1.5rem; font-size: 0.8rem; color: #5b6862; }
 .error { color: var(--red); }

@@ -133,6 +133,27 @@ export interface PanelChip {
   reason: string;
 }
 
+// ---- sign-off (GET /sign-blockers/{run}, POST /sign). The server works out the reasons; the page only lists them and disables the button. ----
+export interface SignReason {
+  code: string; // e.g. CHIP_MISMATCH, REVIEW_OPEN, DOCX_CHANGED
+  message: string;
+}
+
+export interface SignBlockers {
+  run_id: string;
+  can_sign: boolean;
+  blockers: SignReason[];
+  record_sha256: string | null;
+  meanings: string[];
+  note: string;
+}
+
+export interface SignResult {
+  signed: boolean;
+  ledger_seq: string;
+  export: { created: boolean; folder?: string; manifest_sha256?: string; reason?: string };
+}
+
 export interface DossierResponse {
   dossier: DossierNode[];
   note: string;

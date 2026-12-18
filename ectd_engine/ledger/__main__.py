@@ -21,6 +21,7 @@ def build_parser():
     v = sub.add_parser("verify", help="check hashes, signatures, order and anchors")
     v.add_argument("--run", default=None, help="also check that this run is complete, in order, anchored, and its files unchanged")
     v.add_argument("--root", default=None, help="with --run: the folder the RENDER paths are relative to (default: the repo root)")
+    v.add_argument("--export", default=None, help="check a signed export folder (export/<run_id>): its files, manifest.json and the ledger rows must all match (exit 1 with a reason if not)")
     return p
 
 
@@ -45,7 +46,13 @@ def main(argv=None):
             print(f"anchor written: {core.anchor(conn, args.table, args.key_file, args.anchors).name}")
         else:
             key = core.load_key(args.key_file)
-            if args.run:
+            if args.export and args.run:
+                print("ERROR: give --run or --export, not both", file=sys.stderr)
+                return 2
+            if args.export:
+                from ectd_engine.ledger import export as ledger_export
+                res = ledger_export.verify_export(conn, key, args.export, args.table, args.anchors)
+            elif args.run:
                 from ectd_engine.ledger import run as ledger_run
                 res = ledger_run.verify_run(conn, key, args.run, args.table, args.anchors, base=args.root)
             else:

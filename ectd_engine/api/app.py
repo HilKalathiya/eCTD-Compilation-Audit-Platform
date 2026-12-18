@@ -18,8 +18,9 @@ from fastapi.responses import JSONResponse, Response
 from psycopg.errors import UndefinedTable
 from pydantic import BaseModel, Field, ValidationError
 
-from ectd_engine.api import dossier, evidence, review, section_doc, users
+from ectd_engine.api import dossier, evidence, review, section_doc, signoff, users
 from ectd_engine.ledger import core
+from ectd_engine.ledger import export as ledger_export
 from ectd_engine.ledger import run as ledger_run
 from ectd_engine.summary import crosscheck as X
 
@@ -732,6 +733,104 @@ def create_app(settings=None):
                 out["numbers"] = [{k: s(v) for k, v in r.items()} for r in csv.DictReader(fh)]
         return out
 
+    def sign_blockers(conn, k, run_id):
+        """T-106: THE sign-off gate. Every reason a run cannot be signed right now, as [{code, message}]; empty = it may be signed. Worked out here, in Python, from the ledger and the run's files:
+        the browser only shows this list, and anything a client says about it is ignored. A check that cannot be worked out is itself a reason (fail closed)."""
+        out = []
+
+        def add(code, message):
+            out.append(signoff.reason(code, message))
+        rows = core.fetch_rows(conn, cfg.table)
+        evs = events_of(rows, run_id)
+        render_ev = next((e for e in reversed(evs) if e[3] == "RENDER"), None)
+        if render_ev is None:
+            add(signoff.NO_RENDER, f"run {run_id} has no RENDER event: nothing to sign")
+            return out
+        render = render_ev[4]
+        res = ledger_run.verify_run(conn, k, run_id, cfg.table, cfg.anchors_dir, base=cfg.root)
+        if not res.ok:                                                       # a failed, unfinished or changed run (RUN_INCOMPLETE, GRAPH_MISMATCH, RENDER_MISMATCH ...)
+            add(signoff.RUN_VERIFY_FAILED, f"run does not verify: {res.reason}: {res.message}")
+        docx = Path(cfg.root) / render["docx_path"]
+        if not docx.is_file() or ledger_run.sha_file(docx) != render["docx_sha256"]:
+            add(signoff.DOCX_CHANGED, "the docx on disk no longer has the recorded sha256 (edited or missing)")
+        if signoff.is_retired(rows, run_id):
+            add(signoff.RUN_RETIRED, "this run is retired: it is given up and cannot be signed")
+        try:
+            _evs, rdir, doc, snapshot, current = run_doc(run_id)
+        except HTTPException as e:
+            add(signoff.CHECKS_UNREADABLE, f"the section document of this run cannot be read, so its checks cannot be worked out: {e.detail}")
+            return out
+        except Exception:
+            log.warning("sign gate: the section document of run %s could not be built", run_id, exc_info=True)
+            add(signoff.CHECKS_UNREADABLE, "the section document of this run cannot be built, so its checks cannot be worked out")
+            return out
+        states = signoff.chip_counts(doc["blocks"])
+        newest = signoff.newest_draft(cfg.root, run_id)
+        if newest is not None and signoff.newer_than(newest, render_ev[1]):
+            add(signoff.DRAFT_NEWER, "a draft was saved after the docx was rendered: the docx is not the newest text")
+            try:                                                             # the chips of that draft count too (this is where DRAFT_UNCHECKED comes from)
+                blocks = json.loads(newest.read_text(encoding="utf-8"))["blocks"]
+                for c in section_doc.draft_chips(blocks, snapshot, current, section_doc.review_ids(doc["blocks"]), section_doc.read_trace(rdir)):
+                    states[c["state"]] += 1
+            except Exception:
+                log.warning("sign gate: the newest draft of run %s could not be read", run_id, exc_info=True)
+                add(signoff.CHECKS_UNREADABLE, "the newest saved draft cannot be read, so its chips cannot be checked")
+        for state in section_doc.STATES:
+            if state != section_doc.VERIFIED and states[state]:
+                add(signoff.CHIP_PREFIX + state, f"{states[state]} number(s) are {state}: only VERIFIED numbers can be signed")
+        check_of, failed = review_check(snapshot), 0
+        for fid in dict.fromkeys(section_doc.chip_ids(doc["blocks"])):
+            try:
+                verdict = check_of(fid)
+            except Exception:                                                # a source that cannot be shown is not proof (the same rule as the review queue)
+                verdict = evidence.CHECK_FAILED
+            failed += verdict == evidence.CHECK_FAILED
+        if failed:
+            add(signoff.HIGHLIGHT_CHECK_FAILED, f"{failed} fact(s) have a highlight check that fails: the source cell does not say what the fact says")
+        try:
+            queue = review.build_queue(doc["blocks"], snapshot, check_of)
+        except Exception:
+            log.warning("sign gate: the review queue of run %s could not be built", run_id, exc_info=True)
+            queue = None
+            add(signoff.CHECKS_UNREADABLE, "the review queue of this run cannot be built, so it cannot be known whether a review is needed")
+        if queue and not signoff.passed_review(rows, run_id):
+            add(signoff.REVIEW_OPEN, f"{len(queue)} item(s) need a human review and no finished review of this run has the result PASS")
+        return out
+
+    @app.get("/sign-blockers/{run_id}")
+    def get_sign_blockers(run_id: str):
+        """T-106: why a run cannot be signed now (the list the Sign button shows). The same function /sign uses; `can_sign` is just 'the list is empty'."""
+        if not _SAFE_ID.match(run_id):
+            raise HTTPException(400, "run id has characters that are not allowed")
+        conn = cfg.connect()
+        try:
+            evs = need_run(conn, run_id)
+            blockers = sign_blockers(conn, key(), run_id)
+        finally:
+            conn.close()
+        render = render_of(evs)
+        return {"run_id": run_id, "can_sign": not blockers, "blockers": blockers, "record_sha256": render["docx_sha256"] if render else None,
+                "meanings": list(ledger_run.SIGNATURE_MEANINGS), "note": NOT_LOCAL_NOTE}
+
+    def make_export(led, run_id, user_id, docx_name, data, sig_row):
+        """The signed export package export/<run_id>/ (docx + manifest.json) and its EXPORT ledger row. An existing folder is never touched. The signature is already in the ledger, so a failure here is
+        reported in the answer (never raised): the signature stands and `verify --export` has nothing to prove for it."""
+        try:
+            manifest = ledger_export.build_manifest(run_id, sig_row, {docx_name: data})
+            _folder, manifest_sha = ledger_export.write_export(cfg.root, run_id, {docx_name: data}, manifest)
+        except FileExistsError:
+            log.warning("export of run %s not written: the folder already exists (never overwritten)", run_id)
+            return {"created": False, "reason": f"EXPORT_EXISTS: export/{run_id} is already there and is never overwritten"}
+        except (OSError, core.LedgerError) as e:
+            log.warning("export of run %s failed: %s", run_id, type(e).__name__)
+            return {"created": False, "reason": f"EXPORT_FAILED: {type(e).__name__}"}
+        try:
+            row = led.export(user_id, f"export/{run_id}", manifest_sha, sig_row)
+        except Exception as e:
+            log.warning("export of run %s: the EXPORT ledger row failed: %s", run_id, type(e).__name__, exc_info=True)
+            return {"created": False, "reason": f"EXPORT_ROW_FAILED: {type(e).__name__}"}
+        return {"created": True, "folder": f"export/{run_id}", "manifest_sha256": manifest_sha, "ledger_seq": str(row[0])}
+
     @app.post("/sign")
     def post_sign(req: SignRequest):
         if req.meaning not in ledger_run.SIGNATURE_MEANINGS:
@@ -739,6 +838,8 @@ def create_app(settings=None):
             raise HTTPException(400, f"unknown meaning; allowed: {', '.join(ledger_run.SIGNATURE_MEANINGS)}")
         if len(req.password) > users.MAX_PASSWORD:                           # before any hashing
             raise HTTPException(400, f"password is longer than {users.MAX_PASSWORD} characters")
+        if not _SAFE_ID.match(req.run_id):                                   # T-106: the run id becomes a folder name (export/<run_id>)
+            raise HTTPException(400, "run id has characters that are not allowed")
         uid = safe_user(req.user_id)
         conn = cfg.connect()
         try:
@@ -751,18 +852,21 @@ def create_app(settings=None):
             if req.record_sha256 != render["docx_sha256"]:
                 log.info("sign refused: record hash is not the current docx (user %s, run %s)", uid, req.run_id)
                 raise HTTPException(409, "record_sha256 is not the current docx sha256 of this run (older or edited file)")
-            docx = Path(cfg.root) / render["docx_path"]
-            if not docx.is_file() or ledger_run.sha_file(docx) != req.record_sha256:
-                log.info("sign refused: the docx on disk is not the recorded one (user %s, run %s)", uid, req.run_id)
+            blockers = sign_blockers(conn, k, req.run_id)                    # T-106: the one gate; nothing the client sent says anything about it
+            if blockers:
+                codes = [b["code"] for b in blockers]
+                if signoff.RUN_VERIFY_FAILED not in codes:                   # a run that does not verify gets no new row (T-088: nothing is appended for a failed run); every other refusal is logged
+                    core.append(conn, k, "api", ledger_run.SIGN_BLOCKED, {"run_id": req.run_id, "user_id": uid, "meaning": req.meaning, "reasons": codes}, cfg.table)
+                log.info("sign refused: %s (user %s, run %s)", ", ".join(codes), uid, req.run_id)
+                raise HTTPException(409, detail={"code": "SIGN_BLOCKED", "message": f"not signed: {len(blockers)} reason(s): {', '.join(codes)}", "reasons": blockers})
+            data = (Path(cfg.root) / render["docx_path"]).read_bytes()
+            if hashlib.sha256(data).hexdigest() != req.record_sha256:        # the bytes that will be exported are the bytes that were signed
                 raise HTTPException(409, "the docx on disk no longer has this record_sha256 (edited or missing): nothing signed")
-            res = ledger_run.verify_run(conn, k, req.run_id, cfg.table, cfg.anchors_dir, base=cfg.root)
-            if not res.ok:                                                   # a failed, unfinished or changed run cannot be signed
-                log.info("sign refused: run does not verify (%s, run %s)", res.reason, req.run_id)
-                raise HTTPException(409, f"run does not verify, not signing: {res.reason}: {res.message}")
             led = ledger_run.RunLedger(conn, k, run_id=req.run_id, table=cfg.table, anchors_dir=cfg.anchors_dir)
             row = led.signature(req.user_id, name, req.meaning, req.record_sha256)
             log.info("signed: user %s run %s meaning %s ledger seq %s", req.user_id, req.run_id, req.meaning, row[0])
-            return {"signed": True, "ledger_seq": str(row[0]), "run_id": req.run_id, "user_id": req.user_id, "printed_name": name,
+            export = make_export(led, req.run_id, req.user_id, Path(render["docx_path"]).name, data, row)
+            return {"signed": True, "ledger_seq": str(row[0]), "run_id": req.run_id, "user_id": req.user_id, "printed_name": name, "export": export,
                     "meaning": req.meaning, "record_sha256": req.record_sha256, "signed_at_utc": core.parse_payload_strict(row[4])["signed_at_utc"], "note": NOT_LOCAL_NOTE}
         finally:
             conn.close()

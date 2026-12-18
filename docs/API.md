@@ -21,7 +21,8 @@ It binds to `127.0.0.1` only; there is no option to change that. Users are made 
 | `GET /facts/{fact_id}[?run_id=]` | one fact. With `run_id`: from that run's saved graph snapshot; without: from the stability CSV + specification store |
 | `GET /sources/{fact_id}[?run_id=]` | where the fact comes from: `csv_row` (file, row number, the CSV cells) or `pdf_page` (file, page) |
 | `GET /verdicts/{run_id}` | VALIDATOR and CROSSCHECK events, the verify result, and the cross-check number table |
-| `POST /sign` | `{run_id, record_sha256, meaning, user_id, password}` -> writes a `SIGNATURE` ledger event |
+| `GET /sign-blockers/{run_id}` | (T-106) every reason the run can not be signed now: `can_sign`, `blockers` = `[{code, message}]`, `record_sha256` (the docx hash to sign), `meanings`. The same function `/sign` uses |
+| `POST /sign` | `{run_id, record_sha256, meaning, user_id, password}` -> writes a `SIGNATURE` ledger event and the signed export package (T-106) |
 | `GET /approval/{run_id}` | `approved` true/false, why, `signatures` (only those for the current record: seq, user, meaning, time), approvers, stale count, verify result |
 
 Every value is a string (or null), never a float; ledger counts that are ints stay ints.
@@ -31,10 +32,24 @@ Every value is a string (or null), never a float; ledger counts that are ints st
 2. **Lock-out (T-088):** 5 wrong passwords for one user id within 15 minutes lock that user for 15 minutes. Locked = 423 even with the right password (the password is not looked at). The 5th wrong attempt itself answers 423; attempts 1-4 answer 401. Each wrong attempt writes a `SIGN_FAILED` ledger row (`user_id`, `reason` = `BAD_USER_OR_PASSWORD`, `attempt`), the lock writes `SIGN_LOCKED`; never the password. An unknown user id is counted and locked the same way (so the answer does not tell whether a user exists); an id that is not a plain id is written as `(invalid id)`. The count is read from the ledger, so a server restart forgets nothing; a good signature clears the count. Attempts made while locked write no new rows.
 3. The password is checked **every time** against the scrypt hash (else 401; same answer for an unknown user).
 4. The run must exist and have a RENDER (404 / 409).
-5. `record_sha256` must equal the docx sha256 in that run's RENDER **and** the sha256 of the docx on disk now (else 409, nothing written).
-6. `verify --run` must pass for that run now (else 409 with its reason, e.g. `RUN_INCOMPLETE` for a FAILED run, `GRAPH_MISMATCH`, `RENDER_MISMATCH`). A signature on a broken or changed record is never written. The row is written with actor = user id and payload `user_id, printed_name, meaning, record_sha256, signed_at_utc, run_id`, then anchored at once. **No password, no hash, no salt in the ledger or in any answer or log.** A 422 for a bad body lists only where and what, never the input.
+5. `record_sha256` must equal the docx sha256 in that run's RENDER (else 409, nothing written).
+6. **The sign gate (T-106): `sign_blockers(run)` in `ectd_engine/api/app.py`.** It returns every reason the run can not be signed; if the list is not empty `/sign` answers **409** `{detail: {code: "SIGN_BLOCKED", message, reasons: [{code, message}]}}`, writes no `SIGNATURE` and no export, and writes one `SIGN_BLOCKED` ledger row (`run_id, user_id, meaning, reasons` = the codes; never the password). The reasons, all worked out on the server (a field the client adds to the body, such as `blockers: []` or `can_sign: true`, is ignored):
 
-Signing is not blocked by the content rules beyond `verify --run` (full rules come in C4.9).
+| Code | When |
+|---|---|
+| `RUN_VERIFY_FAILED` | `verify --run` fails now (e.g. `RUN_INCOMPLETE` for a FAILED run, `GRAPH_MISMATCH`, `RENDER_MISMATCH`). **No `SIGN_BLOCKED` row is written for this one** (a run that does not verify gets no new row, as in T-088) |
+| `DOCX_CHANGED` | the docx on disk is not the one the RENDER row recorded (edited or missing); `RUN_VERIFY_FAILED` is listed with it, because `verify --run` sees the same change |
+| `CHIP_MISMATCH`, `CHIP_UNTRACED`, `CHIP_STALE`, `CHIP_HUMAN_REVIEW`, `CHIP_DRAFT_UNCHECKED` | one reason per chip state that is not `VERIFIED`, with the count; the chips of the run's document, plus the chips of the newest saved draft if that draft is newer than the docx (this is where `DRAFT_UNCHECKED` can appear) |
+| `HIGHLIGHT_CHECK_FAILED` | the T-093 highlight check of a chip's fact fails, or its source cannot be shown (fail closed) |
+| `REVIEW_OPEN` | the review queue (T-095) is not empty and no finished review of the run has the result `PASS` (a `FAIL` never covers it) |
+| `RUN_RETIRED` | a `REVIEW_RETIRED` row names the run |
+| `DRAFT_NEWER_THAN_DOCX` | a saved draft (`drafts/<run_id>/edit_<n>/draft_text.json`) was written after the RENDER row's time |
+| `CHECKS_UNREADABLE` | the section document, the newest draft or the queue can not be read or built: the checks are not known, so the run is not signed |
+| `NO_RENDER` | the run has no RENDER event |
+
+7. All clear: the signature row is written (actor = user id, payload `user_id, printed_name, meaning, record_sha256, signed_at_utc, run_id`, anchored at once), then **the signed export** `export/<run_id>/` under the API root: `M23.docx` (the bytes that were hashed and signed), `manifest.json` and an `EXPORT` ledger row (details in docs/LEDGER.md). The answer has `export: {created, folder, manifest_sha256, ledger_seq}`. An existing `export/<run_id>/` folder is **never overwritten** (a second signature of the same run keeps the first export; the answer says `created: false`, `reason: EXPORT_EXISTS`). If the export itself fails, the signature stands (it is already in the ledger) and the answer says `created: false` with the reason. **No password, no hash, no salt in the ledger or in any answer or log.** A 422 for a bad body lists only where and what, never the input.
+
+`GET /sign-blockers/{run_id}` runs the same function (404 for an unknown run, 400 for an id with odd characters). The page disables its Sign button from this list (docs/UI.md).
 
 ## GET /approval, the rule
 `approved` only if (1) `verify --run` passes for the run now (chain, anchors, files unchanged), and (2) at least one `approve` SIGNATURE names the **current** docx sha256. The same user signing `approve` twice is one approval (`approval_count` counts people). A signature for an older hash is `stale` and never counts.

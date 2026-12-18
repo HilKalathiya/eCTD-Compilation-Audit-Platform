@@ -1,5 +1,10 @@
 ﻿# STATE (newest first; Claude Code keeps this <= 40 lines; Hil re-uploads it to the Claude Project after each milestone)
 
+## 2026-12-18 — T-106 (C4.9: sign-off blocked while any check fails + signed export) — done, but NO full-suite "Ran N" line: the full `unittest discover` was stopped by the system for low memory. Run instead: signoff+t088+api+ledger(3)+dossier+section+evidence pytest 226 passed (37 new in `tests/test_api_signoff.py`); review RouteWalk 11 passed; vitest 52 (6 new), web build OK
+- **Gate:** `sign_blockers` in `api/app.py`; `/sign` = 409 `SIGN_BLOCKED` with `reasons [{code,message}]`, no SIGNATURE, no export, one `SIGN_BLOCKED` ledger row. Codes: RUN_VERIFY_FAILED, DOCX_CHANGED, CHIP_<state> (5), HIGHLIGHT_CHECK_FAILED, REVIEW_OPEN, RUN_RETIRED, DRAFT_NEWER_THAN_DOCX, CHECKS_UNREADABLE (fail closed). New `GET /sign-blockers/{run_id}` (same function) feeds the UI; client claims in the body are ignored.
+- **Export:** `export/<run_id>/` = docx + `manifest.json` + `EXPORT` ledger row (manifest sha256 inside it); never overwritten (existing folder = signature stands, `created:false`). `python -m ectd_engine.ledger verify --export <folder>`: 0 ok, 1 with a reason (byte changed, manifest edited, row missing, extra/missing file ...). UI: `SignPanel` (button off while the server lists a reason).
+- **Decisions:** no `SIGN_BLOCKED` row when `RUN_VERIFY_FAILED` is a reason (T-088's test pins "no new ledger row" for a FAILED run). DOCX_CHANGED always comes with RUN_VERIFY_FAILED (verify --run sees the same change). `EXPORT_SIGNATURE_MISMATCH` has no planted test (needs a forged ledger row). GLOSSARY.md not updated (not in the card's paths).
+
 ## 2026-12-18 — T-105 (C4.8: real trap gate, refreshed Known limits) — done. Ran 1549 tests, OK (full suite, Postgres + Neo4j up, run by Hil)
 - **Gate is real now:** the old bad-generator test patched `_draw_like_siblings`, which `ReviewStore._plan` never calls, so it passed whatever the traps were. The new gate swaps `ReviewStore._page_real` (the bad generator), keeps the REAL `_page_pick`, and counts calls to `_plan`, `_page_real`, `_page_pick` (each must be > 0). Rule: worst-bot gap(bad) - gap(real) >= 10 points on the same 120 seeds.
 - **Numbers (1-in-6 mix):** real +21.2; inside the range +52.3 (+31.2 over real); fake last digit 3 +78.3 (+57.2); the real generator used as "bad" +0.0 and the gate goes red (planted check of the gate). Calls per run: `_plan` 120, `_page_real` 2040, `_page_pick` 1800.
@@ -25,13 +30,5 @@
 - **Decisions:** logistic bot split by ITEM (a session split memorises the fixed true values: shown in a test); T-099's logistic test moved to the same split; RouteWalk `trailing_zero` strict again; an unbuildable unassigned queue is skipped until restart (fail-open for that run); digit count no longer kept when a pool exists (decimals are).
 - **Flags:** TESTS REMOVED/renamed in `tests/test_api_review.py`, `_t099.py` (hidden-before-session rewrites, logistic split).
 
-## 2026-12-07 — T-099 (C4.8: review assignments, no score oracle, realistic traps) — done (suite run in T-100)
-- **Assignment:** `python -m ectd_engine.api.review assign --run R --user U` logs `REVIEW_ASSIGNED`; values are hidden from then until a finish row names it; one finished attempt per assignment; no assignment = 409 at sign-in. `/finish` and `/summary` return only PASS or FAIL; counts live in the ledger row and the admin `report` CLI (never in `/runs`). Traps are seeded on user + fact-set hash, not run id. A wrong blind entry is a miss even if the item is then rejected.
-- **Traps:** copy the group's shape (min/max end, repeats, gap, last digit). 10 bots on the real run (66 numbers, 3 groups of 20), 300 seeds: all within 5 points (worst +4.8). Oracle bot: 0 of 3 found with PASS/FAIL only (3 of 3 when counts show). Mask: comma decimals, exponent, dict keys, glued numbers; 406 for other body types; clean 503 when the users table is missing.
-- **Flag:** TESTS REMOVED/renamed in `tests/test_api_review.py` (sibling and blind tests rewritten on purpose).
-
-## 2026-12-07 — T-098 (C4.8: challenge items unbeatable without the source) — done
-- **Sessions:** one open session per user and run; traps fixed per user and run by an HMAC seed; items carry opaque `i-` refs. Four detector bots, 600 sessions: all within 5 points (max +1.4). Mask is number-aware; independent `RouteWalk` (19 GET routes, 0 leaks).
-
-## Older tasks (T-097 and earlier)
-Trimmed on 2026-12-08 to keep this file <= 40 lines. Full entries: `git log -p -- STATE.md` (last full copy is in commit `ce6f172` and before).
+## Older tasks (T-099 and earlier)
+Trimmed on 2026-12-18 to keep this file <= 40 lines (T-099 and T-098 entries removed). Full entries: `git log -p -- STATE.md` (last full copy is in commit `ce6f172` and before).
